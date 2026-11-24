@@ -1614,6 +1614,10 @@ def _sparse_attn_decode_ragged_kernel(
     # Compressed K-cache (extra): Triton encoder writes OCP everywhere.
     IS_FNUZ_MAIN: tl.constexpr,
     IS_FNUZ_EXTRA: tl.constexpr,
+    # Plain-row bf16 caches (no UE8M0 packing / scale area) on the non-gfx942
+    # fallback path; rows are dense [nope | rope] bf16.
+    BF16_MAIN: tl.constexpr,
+    BF16_EXTRA: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -1662,31 +1666,48 @@ def _sparse_attn_decode_ragged_kernel(
         block_idx = safe_slot // main_block_size
         pos_in_block = safe_slot % main_block_size
         cache_block_ptr = main_cache_ptr + block_idx.to(tl.int64) * main_cache_stride0
-        token_data_ptr = cache_block_ptr + pos_in_block * 576
-        token_scale_ptr = cache_block_ptr + main_block_size * 576 + pos_in_block * 8
 
-        x_uint8 = tl.load(
-            token_data_ptr[:, None] + nope_offsets[None, :],
-            mask=valid[:, None] & nope_mask[None, :],
-            other=0,
-        )
-        k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_MAIN, fp8_lut_ptr)
-        encoded_scales = tl.load(
-            token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
-            mask=valid[:, None] & nope_mask[None, :],
-            other=127,
-        )
-        scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
-        k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
+        if BF16_MAIN:
+            row_ptr = cache_block_ptr + pos_in_block * (NOPE_DIM + ROPE_DIM)
+            k_nope = tl.load(
+                row_ptr[:, None] + nope_offsets[None, :],
+                mask=valid[:, None] & nope_mask[None, :],
+                other=0.0,
+            )
+            k_rope = tl.load(
+                row_ptr[:, None] + NOPE_DIM + rope_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+        else:
+            token_data_ptr = cache_block_ptr + pos_in_block * 576
+            token_scale_ptr = (
+                cache_block_ptr + main_block_size * 576 + pos_in_block * 8
+            )
+
+            x_uint8 = tl.load(
+                token_data_ptr[:, None] + nope_offsets[None, :],
+                mask=valid[:, None] & nope_mask[None, :],
+                other=0,
+            )
+            k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_MAIN, fp8_lut_ptr)
+            encoded_scales = tl.load(
+                token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
+                mask=valid[:, None] & nope_mask[None, :],
+                other=127,
+            )
+            scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
+            k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
+
+            rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
+            k_rope = tl.load(
+                rope_ptr[:, None] + rope_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+
         k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
         k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
-
-        rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
-        k_rope = tl.load(
-            rope_ptr[:, None] + rope_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
         k_rope = tl.where(valid[:, None], k_rope, zero_rope)
         k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
 
@@ -1725,33 +1746,48 @@ def _sparse_attn_decode_ragged_kernel(
             cache_block_ptr = (
                 extra_cache_ptr + block_idx.to(tl.int64) * extra_cache_stride0
             )
-            token_data_ptr = cache_block_ptr + pos_in_block * 576
-            token_scale_ptr = (
-                cache_block_ptr + extra_block_size * 576 + pos_in_block * 8
-            )
 
-            x_uint8 = tl.load(
-                token_data_ptr[:, None] + nope_offsets[None, :],
-                mask=valid[:, None] & nope_mask[None, :],
-                other=0,
-            )
-            k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_EXTRA, fp8_lut_ptr)
-            encoded_scales = tl.load(
-                token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
-                mask=valid[:, None] & nope_mask[None, :],
-                other=127,
-            )
-            scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
-            k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
+            if BF16_EXTRA:
+                row_ptr = cache_block_ptr + pos_in_block * (NOPE_DIM + ROPE_DIM)
+                k_nope = tl.load(
+                    row_ptr[:, None] + nope_offsets[None, :],
+                    mask=valid[:, None] & nope_mask[None, :],
+                    other=0.0,
+                )
+                k_rope = tl.load(
+                    row_ptr[:, None] + NOPE_DIM + rope_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            else:
+                token_data_ptr = cache_block_ptr + pos_in_block * 576
+                token_scale_ptr = (
+                    cache_block_ptr + extra_block_size * 576 + pos_in_block * 8
+                )
+
+                x_uint8 = tl.load(
+                    token_data_ptr[:, None] + nope_offsets[None, :],
+                    mask=valid[:, None] & nope_mask[None, :],
+                    other=0,
+                )
+                k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_EXTRA, fp8_lut_ptr)
+                encoded_scales = tl.load(
+                    token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
+                    mask=valid[:, None] & nope_mask[None, :],
+                    other=127,
+                )
+                scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
+                k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
+
+                rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
+                k_rope = tl.load(
+                    rope_ptr[:, None] + rope_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+
             k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
             k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
-
-            rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
-            k_rope = tl.load(
-                rope_ptr[:, None] + rope_offsets[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            )
             k_rope = tl.where(valid[:, None], k_rope, zero_rope)
             k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
 
@@ -2880,6 +2916,16 @@ def _rocm_sparse_attn_decode_ragged_triton(
         extra_indices = torch.empty(0, device=q.device, dtype=torch.int32)
         extra_indptr = torch.zeros(num_queries + 1, device=q.device, dtype=torch.int32)
 
+    # Plain-row bf16 caches ride the non-gfx942/950 fallback kernel below;
+    # the split/partial kernels only implement the fp8_ds_mla layout.
+    bf16_main = main_cache.dtype != torch.uint8
+    bf16_extra = extra_cache.dtype != torch.uint8
+    if (bf16_main or bf16_extra) and (_ON_GFX942 or _ON_GFX950):
+        raise NotImplementedError(
+            "Plain bf16 row caches are only supported by the fallback "
+            "single-pass decode kernel, not the gfx942/gfx950 split path"
+        )
+
     block_h = 16
     if out is None:
         out = torch.empty_like(q, dtype=torch.bfloat16)
@@ -2931,6 +2977,8 @@ def _rocm_sparse_attn_decode_ragged_triton(
             ROPE_DIM=rope_head_dim,
             IS_FNUZ_MAIN=is_fnuz,
             IS_FNUZ_EXTRA=False,
+            BF16_MAIN=bf16_main,
+            BF16_EXTRA=bf16_extra,
             BLOCK_H=block_h,
             BLOCK_K=block_k,
             num_warps=8,
@@ -3220,9 +3268,9 @@ def rocm_sparse_attn_decode(
     extra_cache_nan_free: bool = False,
     adaptive_splits: bool = False,
 ) -> None:
-    assert swa_k_cache.dtype == torch.uint8, (
-        "ROCm Triton sparse decode expects uint8 fp8_ds_mla SWA cache, "
-        f"got {swa_k_cache.dtype}"
+    assert swa_k_cache.dtype in (torch.uint8, torch.bfloat16), (
+        "ROCm Triton sparse decode expects uint8 fp8_ds_mla or plain bf16 "
+        f"SWA cache, got {swa_k_cache.dtype}"
     )
     _validate_dsv4_sparse_dims(
         head_dim,
@@ -3240,9 +3288,9 @@ def rocm_sparse_attn_decode(
         assert topk_indices is not None or (
             topk_ragged_indices is not None and topk_ragged_indptr is not None
         )
-        assert kv_cache.dtype == torch.uint8, (
-            "ROCm Triton sparse decode expects uint8 fp8_ds_mla extra cache, "
-            f"got {kv_cache.dtype}"
+        assert kv_cache.dtype in (torch.uint8, torch.bfloat16), (
+            "ROCm Triton sparse decode expects uint8 fp8_ds_mla or plain "
+            f"bf16 extra cache, got {kv_cache.dtype}"
         )
         extra_cache = kv_cache
         if topk_indices is not None:

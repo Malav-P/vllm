@@ -90,6 +90,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     funaudiochat="FunAudioChatConfig",
     granite4_vision="Granite4VisionConfig",
     glm5_next="Glm5NextConfig",
+    ernie5_5_moe="Ernie5_5Config",
     glm5_next_text="Glm5NextTextConfig",
     glm5_next_vision="Glm5NextVisionConfig",
     hyperclovax="HyperCLOVAXConfig",

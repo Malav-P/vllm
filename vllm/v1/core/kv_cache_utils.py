@@ -1572,7 +1572,24 @@ def _get_kv_cache_bytes_per_block(
         for group in kv_cache_groups
     )
     assert bytes_per_block > 0
-    return bytes_per_block
+    # A block-outermost pool shares one block stride across every group, so
+    # specs that flat-row-index their pages (sparse MLA) need that stride to
+    # stay a whole number of their rows even when the largest group's page
+    # sum is not. They publish the required row alignment on their spec
+    # (``MLAAttentionSpec.alignment``); round the shared stride up to the
+    # largest one declared. Page sums of uniformly aligned pools are already
+    # multiples, so this is a no-op for them.
+    row_alignment = max(
+        (
+            align
+            for group in kv_cache_groups
+            for layer_name in group.layer_names
+            if (align := getattr(_get_per_layer_spec(group, layer_name),
+                                 "alignment", None)) is not None
+        ),
+        default=1,
+    )
+    return cdiv(bytes_per_block, row_alignment) * row_alignment
 
 
 def validate_kv_cache_layout(

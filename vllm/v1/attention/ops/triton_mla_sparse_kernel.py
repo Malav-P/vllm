@@ -172,6 +172,7 @@ def _sparse_mla_kernel_final(
     stride_indices_token,
     stride_indices_head,
     sm_scale,
+    sink_ptr,
     index_topk: tl.constexpr,
     kv_group_num: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -179,6 +180,8 @@ def _sparse_mla_kernel_final(
     BLOCK_DV: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
     BLOCK_DPE: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    LOG2E: tl.constexpr,
 ):
     """Single-pass fast path: full topk, write final bf16 output directly."""
     cur_q = tl.program_id(0).to(tl.int64)
@@ -213,6 +216,21 @@ def _sparse_mla_kernel_final(
         BLOCK_DMODEL,
         BLOCK_DPE,
     )
+
+    # Attention sink (ERNIE 5.5 DSA): per-head additive bias in scaled-logit
+    # space, folded into the softmax denominator once — same math as the ROCm
+    # aiter sink kernels. This kernel's logits are in log2 space (sm_scale
+    # already carries LOG2E), so the sink converts with LOG2E too.
+    if HAS_SINK:
+        sink = tl.load(sink_ptr + cur_head, mask=mask_h, other=-1.0e30).to(
+            tl.float32
+        )
+        sink_l2 = sink * LOG2E
+        n_e_max = tl.maximum(e_max, sink_l2)
+        re_scale = tl.exp2(e_max - n_e_max)
+        e_sum = e_sum * re_scale + tl.exp2(sink_l2 - n_e_max)
+        acc = acc * re_scale[:, None]
+        e_max = n_e_max
 
     # Guard against queries with zero valid KV (e_sum == 0 → NaN from 0/0).
     e_sum_safe = tl.where(e_sum > 0, e_sum, 1.0)
@@ -336,11 +354,13 @@ def _sparse_mla_merge_kernel(
     stride_mid_split,
     stride_out_token,
     stride_out_head,
+    sink_ptr,
     NUM_KV_SPLITS: tl.constexpr,
     kv_group_num: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_DV: tl.constexpr,
     BLOCK_DV_TILE: tl.constexpr,
+    HAS_SINK: tl.constexpr,
 ):
     """Stage 2: N-way online-softmax merge of per-split `(out, lse)` tiles.
 
@@ -390,6 +410,21 @@ def _sparse_mla_merge_kernel(
         e_sum = e_sum * old_scale + exp_logic
         e_max = n_e_max
 
+    # Attention sink (ERNIE 5.5 DSA): per-head additive bias in scaled-logit
+    # space, folded in once after the split merge. Unlike the split kernel's
+    # log2-space logits, the mid LSE here is natural-log, so no LOG2E factor.
+    # The sink adds denominator mass only (no value term), same as the ROCm
+    # aiter sink kernels and the single-pass final kernel's epilogue.
+    if HAS_SINK:
+        sink = tl.load(sink_ptr + cur_head, mask=mask_h, other=-1.0e30).to(
+            tl.float32
+        )
+        n_e_max = tl.maximum(e_max, sink)
+        old_scale = tl.exp(e_max - n_e_max)
+        e_sum = e_sum * old_scale + tl.exp(sink - n_e_max)
+        acc = acc * old_scale[:, None]
+        e_max = n_e_max
+
     e_sum_safe = tl.where(e_sum > 0, e_sum, 1.0)
     tl.store(
         out_ptr
@@ -428,6 +463,7 @@ def triton_mla_sparse_attention(
     sm_scale: float,
     num_kv_splits: int | None = None,
     sm_count: int | None = None,
+    sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse MLA attention over topk indices.
 
@@ -438,6 +474,8 @@ def triton_mla_sparse_attention(
         sm_scale:  softmax scale
         num_kv_splits: override auto-heuristic; None/0 = auto, 1 = force single-pass.
         sm_count:  cached device SM count for the split heuristic.
+        sink:      optional per-head additive logit bias [num_heads_q] fp32
+            (ERNIE 5.5 DSA attention sink); None disables the sink path.
 
     Returns:
         out:   [num_tokens, num_heads_q, _BLOCK_DV] bf16
@@ -474,6 +512,11 @@ def triton_mla_sparse_attention(
         device=q.device,
     )
 
+    has_sink = sink is not None
+    # Dummy pointer for the no-sink launch; never dereferenced because the
+    # HAS_SINK constexpr prunes the load at compile time.
+    sink_ptr = sink if has_sink else q
+
     if num_kv_splits == 1:
         _sparse_mla_kernel_final[(num_tokens, num_head_groups)](
             q_buffer=q,
@@ -491,12 +534,15 @@ def triton_mla_sparse_attention(
             stride_indices_token=indices.stride(0),
             stride_indices_head=indices.stride(1),
             sm_scale=sm_scale * LOG2E,
+            sink_ptr=sink_ptr,
             index_topk=index_topk,
             kv_group_num=kv_group_num,
             BLOCK_H=_BLOCK_H,
             BLOCK_DV=_BLOCK_DV,
             BLOCK_DMODEL=_BLOCK_DMODEL,
             BLOCK_DPE=block_dpe,
+            HAS_SINK=has_sink,
+            LOG2E=LOG2E,
         )
         return out
 
@@ -545,11 +591,13 @@ def triton_mla_sparse_attention(
         stride_mid_split=mid_out.stride(2),
         stride_out_token=out.stride(0),
         stride_out_head=out.stride(1),
+        sink_ptr=sink_ptr,
         NUM_KV_SPLITS=num_kv_splits,
         kv_group_num=kv_group_num,
         BLOCK_H=_MERGE_BLOCK_H,
         BLOCK_DV=_BLOCK_DV,
         BLOCK_DV_TILE=_MERGE_BLOCK_DV_TILE,
+        HAS_SINK=has_sink,
         num_warps=2,
     )
     return out
