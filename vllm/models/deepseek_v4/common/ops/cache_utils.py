@@ -684,6 +684,11 @@ _DSV4_COMBINE_TOPK_SWA_WARMUP_INPUTS = zip_inputs(
     dict(compress_ratio=4, topk=1024, topk_width=1024),
     # DSv4-Pro C128A.
     dict(compress_ratio=128, topk=8192, topk_width=8192),
+    # ERNIE 5.5 Flash: index_topk 2048 with sliding-window SWA on the
+    # generic sparse-MLA path — without this variant the first long-context
+    # request JIT-compiles the kernel mid-serve (jit_monitor warning,
+    # latency spike; observed on 4x A100 job 5669194).
+    dict(compress_ratio=1, topk=2048, topk_width=2048),
 )
 
 
