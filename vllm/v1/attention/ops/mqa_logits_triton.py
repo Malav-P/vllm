@@ -89,6 +89,8 @@ def _fp8_paged_mqa_logits_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    CHUNK_START,
+    CHUNK_END,
 ):
     token_id = tl.program_id(0)
     block_rk = tl.program_id(1)
@@ -105,6 +107,11 @@ def _fp8_paged_mqa_logits_kernel(
     context_len = tl.load(context_lens_ptr + token_id)
     if block_rk * block_size >= context_len:
         return
+    # Chunked logits: this launch only covers [CHUNK_START, CHUNK_END) of the
+    # row, so blocks outside the window are skipped entirely.
+    if (block_rk + 1) * block_size <= CHUNK_START or block_rk * block_size >= CHUNK_END:
+        return
+    context_len = tl.minimum(context_len, CHUNK_END)
 
     # int64: unified-KV-pool layer views carry a large block stride (~1e6
     # elements), so int32 `block_idx * stride` wraps once a batch touches
@@ -158,8 +165,10 @@ def _fp8_paged_mqa_logits_kernel(
 
     # Downstream topk reads exactly `[:context_len]` of this row, so writing
     # the same range leaves no uninitialized column for clean_logits=False.
+    # Chunk-relative column: the caller sizes the buffer to the window, not
+    # to max_model_len, so peak memory stays O(chunk_size).
     tl.store(
-        logits_ptr + token_id * stride_l_t + k_offset * stride_l_n,
+        logits_ptr + token_id * stride_l_t + (k_offset - CHUNK_START) * stride_l_n,
         out,
         mask=valid,
     )
@@ -173,6 +182,8 @@ def fp8_paged_mqa_logits_triton(
     block_tables: torch.Tensor,
     max_model_len: int,
     clean_logits: bool = True,
+    chunk_start: int = 0,
+    chunk_end: int | None = None,
 ) -> torch.Tensor:
     """Triton implementation of DeepGEMM's fp8_paged_mqa_logits.
 
@@ -252,6 +263,8 @@ def fp8_paged_mqa_logits_triton(
 
     fp8_lut = _get_e4m3fn_bf16_lut(q.device)
     grid = (B * next_n, block_tables.shape[1])
+    CHUNK_START = chunk_start
+    CHUNK_END = max_model_len if chunk_end is None else chunk_end
     _fp8_paged_mqa_logits_kernel[grid](
         q_byte,
         kv_byte,
@@ -283,6 +296,8 @@ def fp8_paged_mqa_logits_triton(
         BLOCK_H=BLOCK_H,
         BLOCK_D=BLOCK_D,
         BLOCK_N=BLOCK_N,
+        CHUNK_START=CHUNK_START,
+        CHUNK_END=CHUNK_END,
     )
     return logits
 
@@ -446,6 +461,78 @@ def fp8_mqa_logits_triton(
         BLOCK_D=BLOCK_D,
     )
     return logits
+
+
+def fp8_paged_mqa_logits_topk_triton(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    topk_tokens: int,
+    max_model_len: int,
+    chunk_size: int = 8192,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Memory-bounded decode logits + top-k.
+
+    The one-shot path materializes a ``[B*next_n, max_model_len]`` fp32 logits
+    tensor — 512 MB at 131k context, which OOMs the engine — and then runs a
+    separate top-k pass over it. This walks the row in ``chunk_size`` windows,
+    keeping only the running top-``topk_tokens`` per row, so peak memory is
+    ``rows * chunk_size`` regardless of context length.
+
+    Returns ``(values, indices)`` in ``[B*next_n, topk_tokens]``, indices are
+    global token ids (``-1`` where a row has fewer than ``topk_tokens``
+    valid entries).
+    """
+    B, next_n, num_heads, head_dim = q.shape
+    rows = B * next_n
+    dev = q.device
+
+    if context_lens.dim() == 2 and context_lens.shape[1] == next_n:
+        ctx = context_lens.reshape(rows)
+    else:
+        offs = torch.arange(next_n, device=dev, dtype=torch.int32)
+        ctx = (
+            (context_lens.reshape(B, 1).to(torch.int32) - next_n + 1 + offs)
+            .clamp_(min=0)
+            .reshape(rows)
+        )
+
+    best_v = torch.full((rows, topk_tokens), float("-inf"), dtype=torch.float32, device=dev)
+    best_i = torch.full((rows, topk_tokens), -1, dtype=torch.int32, device=dev)
+
+    for start in range(0, max_model_len, chunk_size):
+        end = min(start + chunk_size, max_model_len)
+        # Rows whose context ends before this window contribute nothing.
+        if not bool((ctx > start).any()):
+            continue
+        logits = fp8_paged_mqa_logits_triton(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len=end - start,
+            clean_logits=False,
+            chunk_start=start,
+            chunk_end=end,
+        )
+        # Mask columns past this row's context so -inf never wins a top-k slot.
+        cols = torch.arange(start, end, device=dev, dtype=torch.int32)
+        valid = cols[None, :] < ctx[:, None]
+        logits = torch.where(valid, logits, float("-inf"))
+        v, i = torch.topk(logits, topk_tokens, dim=-1)
+        i = i.to(torch.int32) + start
+        # Merge running best with this window's best.
+        mv = torch.cat([best_v, v], dim=-1)
+        mi = torch.cat([best_i, i], dim=-1)
+        best_v, mi2 = torch.topk(mv, topk_tokens, dim=-1)
+        best_i = torch.gather(mi, -1, mi2)
+        # Retire rows that can never fill: keep -1 padding at the tail.
+        best_i = torch.where(best_v > float("-inf"), best_i, -1)
+
+    return best_v, best_i
 
 
 def warmup_fp8_mqa_logits_triton(
