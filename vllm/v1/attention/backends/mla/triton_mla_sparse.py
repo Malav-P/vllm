@@ -10,10 +10,16 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
+    AttentionLayer,
     MultipleOf,
+)
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    flat_kv_row_view,
+    triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.mla.xpu_mla_sparse import (
     XPUMLASparseImpl,
@@ -44,10 +50,19 @@ class TritonMLASparseMetadataBuilder(XPUMLASparseMetadataBuilder):
 
 class TritonMLASparseImpl(XPUMLASparseImpl):
     """Triton sparse-MLA impl with split-KV decode (3-7× faster than the
-    single-pass XPU base for single-query decode on SM80 / SM121)."""
+    single-pass XPU base for single-query decode on SM80 / SM121).
+
+    Supports DCP: the kernel returns the natural-log LSE, and the indexer's
+    global top-k ids are filtered to this rank's local KV shard."""
+
+    can_return_lse_for_decode: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        cfg = get_current_vllm_config_or_none()
+        self._cp_interleave = (
+            cfg.parallel_config.cp_kv_cache_interleave_size if cfg is not None else 1
+        )
         self._sm_count: int | None = None
         if self.topk_indices_buffer is not None:
             self._sm_count = num_compute_units(self.topk_indices_buffer.device.index)
@@ -72,6 +87,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 sm_scale=self.softmax_scale,
                 num_kv_splits=splits,
                 sm_count=self._sm_count,
+                return_lse=self.need_to_return_lse_for_decode,
             )
         indexer_num_heads = getattr(indexer, "n_head", _INDEXER_NUM_HEADS)
         indexer_head_dim = getattr(indexer, "head_dim", _INDEXER_HEAD_DIM)
@@ -107,6 +123,60 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             sm_count=self._sm_count,
         )
         return output[:, : self.num_heads, :]
+
+    def forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: XPUMLASparseMetadata,
+        layer: AttentionLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if not self.need_to_return_lse_for_decode:
+            return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
+
+        if is_quantized_kv_cache(self.kv_cache_dtype):
+            raise NotImplementedError("FP8 kv is not supported with Triton MLA Sparse")
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        # q carries the DCP-gathered heads; the output keeps all of them for
+        # the cross-rank LSE merge.
+        num_tokens = q.shape[0]
+        assert self.topk_indices_buffer is not None
+        topk_indices = self.topk_indices_buffer[:num_tokens]
+
+        kv_rows, block_stride_rows = flat_kv_row_view(
+            kv_c_and_k_pe_cache, attn_metadata.block_size
+        )
+        # Indexer emits global token ids; keep this rank's shard as local slots.
+        # compact_valid_to_front=False keeps scattered -1s, which the kernel masks.
+        local_indices = triton_filter_and_convert_dcp_index(
+            attn_metadata.req_id_per_token[:num_tokens],
+            attn_metadata.block_table,
+            topk_indices,
+            dcp_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self._cp_interleave,
+            BLOCK_SIZE=attn_metadata.block_size,
+            BLOCK_STRIDE_ROWS=block_stride_rows,
+            NUM_TOPK_TOKENS=topk_indices.shape[1],
+            compact_valid_to_front=False,
+        )
+        assert isinstance(local_indices, torch.Tensor)
+
+        out, lse = triton_mla_sparse_attention(
+            q,
+            kv_rows.view(-1, 1, kv_rows.shape[-1]),
+            local_indices.view(num_tokens, 1, -1),
+            sm_scale=self.softmax_scale,
+            sm_count=self._sm_count,
+            return_lse=True,
+        )
+        # (0, -inf) is the identity of the cross-rank merge: drops this rank
+        # from rows where it owns none of the selected tokens.
+        empty_rows = (local_indices == -1).all(dim=-1)
+        out.masked_fill_(empty_rows.view(-1, 1, 1), 0.0)
+        lse.masked_fill_(empty_rows.view(-1, 1), float("-inf"))
+        return out, lse
 
 
 class TritonMLASparseBackend(AttentionBackend):

@@ -114,3 +114,81 @@ def test_short_prefill_no_nan(num_kv_splits, kv_cache):
     )
     assert not torch.isnan(out).any()
     assert not torch.isinf(out).any()
+
+
+def _reference_lse(q, kv_cache, indices, sm_scale):
+    lse = torch.empty(q.shape[0], q.shape[1], dtype=torch.float32, device=q.device)
+    for t in range(q.shape[0]):
+        idx = indices[t, 0]
+        k = kv_cache[idx[idx >= 0].long(), 0].float()
+        lse[t] = torch.logsumexp(q[t].float() @ k.T * sm_scale, dim=-1)
+    return lse
+
+
+@pytest.mark.parametrize("num_kv_splits", [1, 4])
+def test_returned_lse_matches_reference(num_kv_splits, kv_cache):
+    torch.manual_seed(0)
+    num_tokens, num_heads, topk = 4, 64, 2048
+    q = torch.randn(num_tokens, num_heads, _DIM_QK, dtype=torch.bfloat16, device="cuda")
+    indices = torch.randint(
+        0, kv_cache.shape[0], (num_tokens, 1, topk), dtype=torch.int32, device="cuda"
+    )
+    out, lse = triton_mla_sparse_attention(
+        q,
+        kv_cache,
+        indices,
+        sm_scale=0.0417,
+        num_kv_splits=num_kv_splits,
+        return_lse=True,
+    )
+    out_plain = triton_mla_sparse_attention(
+        q, kv_cache, indices, sm_scale=0.0417, num_kv_splits=num_kv_splits
+    )
+    torch.testing.assert_close(out, out_plain, atol=0, rtol=0)
+    torch.testing.assert_close(
+        lse, _reference_lse(q, kv_cache, indices, 0.0417), atol=2e-2, rtol=1e-3
+    )
+
+
+@pytest.mark.parametrize("dcp_size", [2, 8])
+@pytest.mark.parametrize("num_kv_splits", [1, 4])
+def test_dcp_shard_merge_matches_unsharded(dcp_size, num_kv_splits, kv_cache):
+    """Sharding the topk set across DCP ranks and LSE-merging the per-shard
+    outputs must reproduce the unsharded attention, including rows where some
+    ranks own none of the selected tokens (masked to the (0, -inf) identity,
+    as the backend does)."""
+    torch.manual_seed(0)
+    num_tokens, num_heads, topk = 6, 64, 2048
+    q = torch.randn(num_tokens, num_heads, _DIM_QK, dtype=torch.bfloat16, device="cuda")
+    indices = torch.randint(
+        0, kv_cache.shape[0], (num_tokens, 1, topk), dtype=torch.int32, device="cuda"
+    )
+    # Short rows: only a few valid slots, so most ranks get an empty shard.
+    indices[0, 0, 3:] = -1
+    indices[1, 0, 1:] = -1
+    out_ref = triton_mla_sparse_attention(
+        q, kv_cache, indices, sm_scale=0.0417, num_kv_splits=1
+    )
+
+    outs, lses = [], []
+    for rank in range(dcp_size):
+        owned = (indices >= 0) & (indices % dcp_size == rank)
+        shard = torch.where(owned, indices, -1)
+        out, lse = triton_mla_sparse_attention(
+            q,
+            kv_cache,
+            shard,
+            sm_scale=0.0417,
+            num_kv_splits=num_kv_splits,
+            return_lse=True,
+        )
+        empty = (shard == -1).all(dim=-1)
+        out = out.float().masked_fill(empty.view(-1, 1, 1), 0.0)
+        lse = lse.masked_fill(empty.view(-1, 1), float("-inf"))
+        assert not torch.isnan(lse).any()
+        outs.append(out)
+        lses.append(lse)
+    lse_all = torch.stack(lses)
+    weights = torch.exp(lse_all - torch.logsumexp(lse_all, dim=0))
+    merged = (weights.unsqueeze(-1) * torch.stack(outs)).sum(dim=0)
+    torch.testing.assert_close(merged, out_ref.float(), atol=5e-2, rtol=5e-3)
