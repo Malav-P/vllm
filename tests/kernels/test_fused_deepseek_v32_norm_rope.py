@@ -43,9 +43,10 @@ INDEX_HEAD_DIM = 128
 HIDDEN = 6144
 EPS = 1e-6
 
+# Below SM89 the kernels encode fp8 in software (vllm.v1.attention.ops.fp8_sm80).
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
-    reason="deepseek_v32 fused kernels require CUDA with fp8 (SM89+)",
+    not current_platform.is_cuda(),
+    reason="deepseek_v32 fused kernels require CUDA",
 )
 
 

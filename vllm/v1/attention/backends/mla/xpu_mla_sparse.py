@@ -104,6 +104,9 @@ class XPUMLASparseMetadata(AttentionMetadata):
     num_decodes: int = 0
     num_prefills: int = 0
     num_decode_tokens: int = 0
+    # Read by the shared layer's `_use_sparse_mha`; None keeps every token on
+    # the sparse MQA path.
+    prefill: None = None
 
 
 @dataclass

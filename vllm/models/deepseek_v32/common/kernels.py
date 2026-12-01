@@ -7,6 +7,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.v1.attention.ops.fp8_sm80 import _encode_e4m3fn_u8
 
 # Cache of tiny 1-element dummy tensors (per device, dtype) reused by the
 # has_indexer=False path so the indexer args don't allocate every call.
@@ -56,7 +57,7 @@ def _fp8_ue8m0_quantize(vals):
     amax = tl.max(tl.abs(vals))
     scale = tl.div_rn(tl.maximum(amax, 1e-4), 448.0)
     scale = tl.math.exp2(tl.math.ceil(tl.math.log2(scale)))
-    fp8_vals = tl.div_rn(vals, scale).to(tl.float8e4nv)
+    fp8_vals = _encode_e4m3fn_u8(tl.div_rn(vals, scale))
     return fp8_vals, scale
 
 
@@ -272,7 +273,7 @@ def _fused_norm_rope_kernel(
                 # scale = amax / 448 (fp8 e4m3 max), matching the reference
                 # concat_and_cache_ds_mla kernel; floored to FLT_MIN.
                 tile_scale = tl.maximum(tile_amax * (1.0 / 448.0), 1.1754944e-38)
-                kv_c_fp8 = tl.reshape((kv_2d / tile_scale).to(tl.float8e4nv), (KV_DIM,))
+                kv_c_fp8 = tl.reshape(_encode_e4m3fn_u8(kv_2d / tile_scale), (KV_DIM,))
                 tl.store(mla_cache_ptr + byte_base + kv_block, kv_c_fp8)
                 tile_off = tl.arange(0, MLA_NUM_TILES)
                 tl.store(
@@ -292,16 +293,16 @@ def _fused_norm_rope_kernel(
             # kv_c_normed (KV_DIM elements)
             if MLA_CACHE_FP8:
                 scale = tl.load(mla_cache_scale_ptr)
-                kv_c_fp8 = (kv_c.to(tl.float32) / scale).to(tl.float8e4nv)
+                kv_c_fp8 = _encode_e4m3fn_u8(kv_c.to(tl.float32) / scale)
                 tl.store(dst + kv_block, kv_c_fp8)
             else:
                 tl.store(dst + kv_block, kv_c)
             # k_pe_roped (from registers, interleaved layout)
             if MLA_CACHE_FP8:
-                tl.store(dst + KV_DIM + dim_off * 2, (r1 / scale).to(tl.float8e4nv))
+                tl.store(dst + KV_DIM + dim_off * 2, _encode_e4m3fn_u8(r1 / scale))
                 tl.store(
                     dst + KV_DIM + dim_off * 2 + 1,
-                    (r2 / scale).to(tl.float8e4nv),
+                    _encode_e4m3fn_u8(r2 / scale),
                 )
             else:
                 tl.store(dst + KV_DIM + dim_off * 2, r1)
@@ -473,8 +474,7 @@ def fused_norm_rope(
         idx_cache_scale_view = indexer_k_cache.view(torch.uint8).view(torch.float32)
         idx_cache_block_size = indexer_k_cache.shape[1]
         idx_cache_stride = indexer_k_cache.shape[2]
-        if indexer_k_cache.dtype == torch.uint8:
-            indexer_k_cache = indexer_k_cache.view(torch.float8_e4m3fn)
+        indexer_k_cache = indexer_k_cache.view(torch.uint8)
     else:
         idx_cache_scale_view = None
         idx_cache_block_size = 1
@@ -499,12 +499,12 @@ def fused_norm_rope(
             mla_entry_stride = u8_cache.stride(1)
             mla_ds_scale_view = u8_cache.view(torch.float32)
             mla_ds_rope_view = u8_cache.view(torch.bfloat16)
-            mla_kv_cache = u8_cache.view(torch.float8_e4m3fn)
+            mla_kv_cache = u8_cache
         else:
             mla_block_stride = mla_kv_cache.stride(0)
             mla_entry_stride = mla_kv_cache.stride(1)
-            if mla_cache_fp8 and mla_kv_cache.dtype == torch.uint8:
-                mla_kv_cache = mla_kv_cache.view(torch.float8_e4m3fn)
+            if mla_cache_fp8:
+                mla_kv_cache = mla_kv_cache.view(torch.uint8)
         if mla_k_scale is None:
             mla_k_scale = torch.ones(1, dtype=torch.float32, device=device)
     else:
@@ -680,7 +680,7 @@ def _fused_q_kernel(
                     + ql_nope_off,
                     mask=ql_nope_mask,
                 ).to(tl.float32)
-                ql_nope_fp8 = (ql_nope / scale).to(tl.float8e4nv)
+                ql_nope_fp8 = _encode_e4m3fn_u8(ql_nope / scale)
                 tl.store(
                     mqa_q_fp8_ptr
                     + tok_idx * mqa_q_fp8_stride0
@@ -730,7 +730,7 @@ def _fused_q_kernel(
                         + q_head_idx * mqa_q_fp8_stride1
                         + QL_NOPE_DIM
                         + rot_off * 2,
-                        (r1 / scale).to(tl.float8e4nv),
+                        _encode_e4m3fn_u8(r1 / scale),
                     )
                     tl.store(
                         mqa_q_fp8_ptr
@@ -739,7 +739,7 @@ def _fused_q_kernel(
                         + QL_NOPE_DIM
                         + rot_off * 2
                         + 1,
-                        (r2 / scale).to(tl.float8e4nv),
+                        _encode_e4m3fn_u8(r2 / scale),
                     )
                 else:
                     # bf16 query: write the RoPE'd q_pe unquantized.
@@ -894,8 +894,9 @@ def fused_q(
             dtype=torch.float8_e4m3fn,
             device=q_pe.device,
         )
-        # Placeholder; pid 0 packs q_pe into mqa_q_fp8 instead.
-        q_pe_out = mqa_q_fp8
+        # Placeholder (never written); pid 0 packs q_pe into mqa_q_fp8 instead.
+        # uint8 so no fp8e4nv pointer reaches the kernel signature on SM80.
+        q_pe_out = mqa_q_fp8.view(torch.uint8)
         mqa_q = mqa_q_fp8
     else:
         # bf16 path: only the RoPE'd q_pe is produced; ql_nope used directly.
@@ -925,6 +926,9 @@ def fused_q(
         )
         return index_q_fp8, index_weights_out, mqa_q
 
+    # The kernel stores e4m3fn bytes (SM80 Triton has no fp8e4nv convert).
+    index_q_u8 = index_q_fp8.view(torch.uint8)
+    mqa_q_fp8_arg = mqa_q_fp8.view(torch.uint8) if quantize_mqa else mqa_q_fp8
     use_pdl = current_platform.is_arch_support_pdl()
     _fused_q_kernel[(num_tokens, 3, grid_heads)](
         positions,
@@ -942,16 +946,16 @@ def fused_q(
         index_q_cos_sin_cache,
         index_q_cos_sin_cache.stride(0),
         index_q_cos_sin_cache.shape[-1] // 2,
-        index_q_fp8,
-        index_q_fp8.stride(0),
-        index_q_fp8.stride(1),
+        index_q_u8,
+        index_q_u8.stride(0),
+        index_q_u8.stride(1),
         index_q_head_dim,
         ql_nope,
         ql_nope.stride(0),
         ql_nope.stride(1),
-        mqa_q_fp8,
-        mqa_q_fp8.stride(0),
-        mqa_q_fp8.stride(1),
+        mqa_q_fp8_arg,
+        mqa_q_fp8_arg.stride(0),
+        mqa_q_fp8_arg.stride(1),
         q_scale,
         ql_nope.shape[2],
         triton.next_power_of_2(ql_nope.shape[2]),
