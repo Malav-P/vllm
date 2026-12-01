@@ -72,6 +72,9 @@ class Ernie5_5MLP(nn.Module):
 @triton.jit
 def _sigmoid(x):
     # torch's fp32 CUDA sigmoid: 1 / (1 + expf(-x)), IEEE division.
+    # Upcast first: bf16 logits (ER55_GATE_BF16) hit this kernel too, and
+    # the fp32 literal + bf16 operand mix has no implicit promotion.
+    x = x.to(tl.float32)
     return tldevice.div_rn(1.0, 1.0 + tldevice.exp(-x))
 
 
@@ -317,12 +320,20 @@ class Ernie5_5MoE(nn.Module):
             self.physical_expert_start + self.n_local_physical_experts
         )
 
+        # ER55_GATE_BF16: store the gate weight and emit logits in bf16. On
+        # SM80 none of the specialized router GEMM tiers apply, so the fp32
+        # gate costs a bf16->fp32 input cast + an fp32 GEMM per layer; the
+        # routing microbench (bench-routing.pbs) showed identical top-k with
+        # bf16 weights. Opt-in for the decode A/B.
+        gate_dtype = (
+            torch.bfloat16 if envs.ER55_GATE_BF16 else torch.float32
+        )
         self.gate = GateLinear(
             hidden_size,
             2 * num_experts,
             bias=False,
-            out_dtype=torch.float32,
-            params_dtype=torch.float32,
+            out_dtype=gate_dtype,
+            params_dtype=gate_dtype,
             prefix=f"{prefix}.gate",
         )
         self.gate.routed_scaling_factor_param = nn.Parameter(
