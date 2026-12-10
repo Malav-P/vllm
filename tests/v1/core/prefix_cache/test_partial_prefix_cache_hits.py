@@ -2875,3 +2875,35 @@ def test_checkpoint_reservation_matches_worker(
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end
+
+
+def test_same_step_duplicate_block_does_not_defer_materialized_hit():
+    """Caching a duplicate block under the same hash in Step 2 must not mark
+    the already-materialized Step 1 block unmaterialized."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=16,
+        full_block_size=16,
+        mamba_block_size=16,
+        num_blocks=32,
+        num_prefill_checkpoint_blocks=1,
+    )
+    tokens = list(range(33))
+
+    # Step 1: commit blocks for [0, 32).
+    req0 = make_request("req0", tokens, 16, sha256)
+    cb0, nc0, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, len(tokens), nc0, cb0) is not None
+    manager.new_step_starts()
+
+    # Step 2: req1 skips prefix lookup and caches duplicate blocks under the
+    # same hashes.
+    req1 = make_request("req1", tokens, 16, sha256)
+    assert manager.allocate_slots(req1, len(tokens)) is not None
+
+    # req2 hits the Step 1 materialized blocks and must be admitted in Step 2.
+    req2 = make_request("req2", tokens, 16, sha256)
+    cb2, nc2, _ = manager.get_computed_blocks(req2)
+    assert nc2 == 32
+    assert manager.allocate_slots(req2, len(tokens) - nc2, nc2, cb2) is not None
+

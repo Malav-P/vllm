@@ -2699,8 +2699,7 @@ def test_prefill_hybrid_model_mamba_align():
     Regression test for https://github.com/vllm-project/vllm/issues/34361.
     With prefix caching, allocate_new_blocks() pads req_to_blocks with
     null blocks. cache_full_blocks() correctly skips them, but
-    MambaManager.cache_blocks() must also skip null blocks when tracking
-    cached_blocks_this_step.
+    MambaManager.cache_blocks() must also skip null blocks.
     """
     block_size = 16
     num_blocks = 30
