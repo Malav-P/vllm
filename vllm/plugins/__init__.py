@@ -84,6 +84,12 @@ def load_general_plugins():
         return
     plugins_loaded = True
 
+    # ERNIE 5.5 is in-tree but its serving hooks (renderer, parsers, config
+    # convertors) still install the way its out-of-tree plugin did.
+    from vllm.model_executor.models import ernie5_5
+
+    ernie5_5.register()
+
     plugins = load_plugins_by_group(group=DEFAULT_PLUGINS_GROUP)
     # general plugins, we only need to execute the loaded functions
     for func in plugins.values():

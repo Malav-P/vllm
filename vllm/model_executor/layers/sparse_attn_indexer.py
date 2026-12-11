@@ -366,6 +366,11 @@ def sparse_attn_indexer(
             dense_mha_metadata_layer_name,
             use_fp4_cache,
         )
+    if kv_cache.ndim == 4:
+        # Block-outermost layouts bind [num_blocks, 1, block_size, width]; the
+        # C++ insert/gather ops read block_size from dim 1.
+        assert kv_cache.shape[1] == 1
+        kv_cache = kv_cache.squeeze(1)
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     slot_mapping = attn_metadata_narrowed.slot_mapping

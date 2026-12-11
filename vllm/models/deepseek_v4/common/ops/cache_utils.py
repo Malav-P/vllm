@@ -378,6 +378,86 @@ def dequantize_and_gather_k_cache_triton(
     )
 
 
+@triton.jit
+def _gather_k_cache_bf16_kernel(
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    k_cache_ptr,
+    seq_lens_ptr,
+    block_table_ptr,
+    offset,
+    gather_lens_ptr,
+    # Constants
+    max_blocks_per_seq: tl.constexpr,
+    cache_block_size: tl.constexpr,  # rows (tokens or states) per block
+    block_stride: tl.constexpr,  # rows between consecutive blocks
+    head_dim: tl.constexpr,  # 512
+):
+    """Gather plain-row bf16 cache rows into the dense prefill workspace."""
+    batch_idx = tl.program_id(0)
+    worker_id = tl.program_id(1)
+    num_workers = tl.num_programs(1)
+
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    if gather_lens_ptr is not None:  # noqa: SIM108
+        gather_len = tl.load(gather_lens_ptr + batch_idx)
+    else:
+        # Gather all rows
+        gather_len = seq_len
+    start_pos = seq_len - gather_len
+
+    cols = tl.arange(0, head_dim)
+    for i in range(worker_id, gather_len, num_workers):
+        pos = start_pos + i
+        block_in_seq = pos // cache_block_size
+        pos_in_block = pos % cache_block_size
+        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+        physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)
+        src_ptr = (
+            k_cache_ptr
+            + physical_block_idx.to(tl.int64) * block_stride
+            + pos_in_block * head_dim
+        )
+        row = tl.load(src_ptr + cols)
+        out_row_ptr = (
+            out_ptr + batch_idx * out_stride0 + (offset + i) * out_stride1
+        )
+        tl.store(out_row_ptr + cols, row)
+
+
+def gather_k_cache_bf16(
+    # [num_reqs, max_num_tokens, head_size]
+    out: torch.Tensor,
+    # [num_blocks, block_size, head_dim] bf16
+    k_cache: torch.Tensor,
+    # [num_reqs]
+    seq_lens: torch.Tensor,
+    # [num_reqs]
+    gather_lens: torch.Tensor | None,
+    # [num_reqs, max_blocks_per_seq]
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> None:
+    num_reqs = seq_lens.shape[0]
+    NUM_WORKERS = 128
+    _gather_k_cache_bf16_kernel[(num_reqs, NUM_WORKERS)](
+        out,
+        out.stride(0),
+        out.stride(1),
+        k_cache,
+        seq_lens,
+        block_table,
+        offset,
+        gather_lens,
+        max_blocks_per_seq=block_table.shape[-1],
+        cache_block_size=block_size,
+        block_stride=k_cache.stride(0),
+        head_dim=k_cache.shape[-1],
+    )
+
+
 def dequantize_and_gather_k_cache(
     # [num_reqs, max_num_tokens, head_size]
     out: torch.Tensor,
@@ -407,6 +487,13 @@ def dequantize_and_gather_k_cache(
         )
 
         dequantize_and_gather_k_cache_cutedsl(
+            out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
+        )
+        return
+
+    if k_cache.dtype != torch.uint8:
+        # Plain-row cache (bf16 KV): rows are already dense; gather only.
+        gather_k_cache_bf16(
             out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
         )
         return
@@ -597,6 +684,11 @@ _DSV4_COMBINE_TOPK_SWA_WARMUP_INPUTS = zip_inputs(
     dict(compress_ratio=4, topk=1024, topk_width=1024),
     # DSv4-Pro C128A.
     dict(compress_ratio=128, topk=8192, topk_width=8192),
+    # ERNIE 5.5 Flash: index_topk 2048 with sliding-window SWA on the
+    # generic sparse-MLA path — without this variant the first long-context
+    # request JIT-compiles the kernel mid-serve (jit_monitor warning,
+    # latency spike; observed on 4x A100 job 5669194).
+    dict(compress_ratio=1, topk=2048, topk_width=2048),
 )
 
 

@@ -64,6 +64,9 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             cfg.parallel_config.cp_kv_cache_interleave_size if cfg is not None else 1
         )
         self._sm_count: int | None = None
+        # Optional per-head attention sink (ERNIE 5.5 DSA), an fp32 tensor of
+        # num_heads additive logit biases; None keeps the sink-free kernels.
+        self.sinks: torch.Tensor | None = kwargs.get("sinks")
         if self.topk_indices_buffer is not None:
             self._sm_count = num_compute_units(self.topk_indices_buffer.device.index)
         self._warmup_autotune(kwargs["indexer"])
@@ -79,6 +82,13 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
         q = torch.empty(1, self.num_heads, dim_qk, dtype=torch.bfloat16, device=device)
         kv = torch.empty(64, 1, dim_qk, dtype=torch.bfloat16, device=device)
         indices = torch.zeros(1, 1, topk, dtype=torch.int32, device=device)
+        # The real sinks parameter may still live on CPU at layer init; warm
+        # the HAS_SINK kernel variants with a device dummy of the same shape.
+        sink = (
+            torch.zeros(self.num_heads, dtype=torch.float32, device=device)
+            if self.sinks is not None
+            else None
+        )
         for splits in KV_SPLITS_CANDIDATES:
             triton_mla_sparse_attention(
                 q,
@@ -88,6 +98,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 num_kv_splits=splits,
                 sm_count=self._sm_count,
                 return_lse=self.need_to_return_lse_for_decode,
+                sink=sink,
             )
         indexer_num_heads = getattr(indexer, "n_head", _INDEXER_NUM_HEADS)
         indexer_head_dim = getattr(indexer, "head_dim", _INDEXER_HEAD_DIM)
@@ -121,6 +132,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             topk_indices,
             sm_scale=self.softmax_scale,
             sm_count=self._sm_count,
+            sink=self.sinks,
         )
         return output[:, : self.num_heads, :]
 
@@ -223,6 +235,12 @@ class TritonMLASparseBackend(AttentionBackend):
 
     @classmethod
     def is_sparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_sink(cls) -> bool:
+        # The kernels fold a per-head additive logit bias into the online
+        # softmax (ERNIE 5.5 DSA attention sink).
         return True
 
     @staticmethod

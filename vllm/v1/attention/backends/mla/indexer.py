@@ -106,6 +106,54 @@ def _prepare_uniform_decode_kernel(
     tl.store(decode_lens_ptr + idx, 1)
 
 
+@triton.jit
+def _expand_varlen_rows_kernel(
+    seq_lens_or_offsets_ptr,
+    decode_lens_ptr,
+    query_start_loc_ptr,
+    output_ptr,
+    token_to_req_ptr,
+    num_decodes,
+    use_offsets: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Expand per-request values to per-token rows (flattened varlen decode).
+
+    One program per request (plus a trailing no-op program so a request that
+    starts exactly at num_decodes can be masked off); walks that request's
+    decode_lens rows with a grid-stride loop. Replaces the
+    repeat_interleave + add + arange chain (three aten dispatches and a D2H
+    sync per step on the SM80 path).
+
+    output[row_start + i] = base + (row_start + i) + 1, i in [0, d):
+    the added index is the GLOBAL flattened-row index, matching the
+    arange_buffer[:actual_expanded] of the old repeat_interleave path
+    (per-request local indices would differ by row_start).
+
+    use_offsets=0: base = seq_lens[b] - decode_lens[b] - qsl[b]
+    use_offsets=1: base = offsets[b] (pre-subtracted the same way)
+
+    token_to_req may be None; when non-null it receives the request id per
+    row. Rows at or beyond the expanded length are zeroed by the caller.
+    """
+    req_id = tl.program_id(0)
+    row_start = tl.load(query_start_loc_ptr + req_id)
+    row_end = tl.load(query_start_loc_ptr + req_id + 1)
+    if req_id == num_decodes:
+        row_end = row_start
+    d = tl.load(decode_lens_ptr + req_id)
+    base = tl.load(seq_lens_or_offsets_ptr + req_id)
+    if not use_offsets:
+        base = base - d - row_start
+    for i in tl.range(0, d, BLOCK_SIZE):
+        off = i + tl.arange(0, BLOCK_SIZE)
+        mask = off < d
+        rows = row_start + off
+        tl.store(output_ptr + rows, base + rows + 1, mask=mask)
+        if token_to_req_ptr is not None:
+            tl.store(token_to_req_ptr + rows, req_id, mask=mask)
+
+
 def split_indexer_prefill_chunks(
     seq_lens_cpu: torch.Tensor,
     query_lens_cpu: torch.Tensor,
@@ -844,7 +892,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 return seq_lens, block_table, decode_lens, num_decode_tokens, False
-            else:
                 # Variable decode lengths.
                 # Assume 4 requests with seq_lens [10, 7, 12, 0] (the final req is
                 # padding) and decode_lens [3, 1, 4, 0] in the below example comments.
@@ -854,22 +901,22 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # 3 + 1 + 4 + 0 = 8
                 actual_expanded = int(decode_lens_cpu.sum().item())
 
-                # Fuse expanded_base and expanded_starts into a single
-                # repeat_interleave:
                 # seq_len_i = (context_start[b] - query_start_loc[b]) + arange[i] + 1
                 # where context_start[b] = seq_lens[b] - decode_lens[b].
                 # Example: offsets = [7-0, 6-3, 8-4, 0-8] = [7, 3, 4, -8]
                 # expanded_offsets  = [7, 7, 7, 3, 4, 4, 4, 4]
                 # result            = [8, 9, 10, 7, 9, 10, 11, 12]
-                expanded_offsets = torch.repeat_interleave(
+                # One fused kernel replaces repeat_interleave + add + arange
+                # (three aten dispatches + a D2H sync per step).
+                _expand_varlen_rows_kernel[(num_decodes + 1,)](
                     seq_lens - decode_lens - query_start_loc,
                     decode_lens,
-                    output_size=actual_expanded,
-                )
-
-                # [8, 9, 10, 7, 9, 10, 11, 12, ...] where ... is unused buffer space
-                self.decode_seq_lens_buffer[:actual_expanded] = (
-                    expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                    query_start_loc,
+                    self.decode_seq_lens_buffer,
+                    None,  # token_to_req
+                    num_decodes,
+                    use_offsets=True,
+                    BLOCK_SIZE=1024,
                 )
                 self.decode_seq_lens_buffer[actual_expanded:] = 0
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
@@ -936,13 +983,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
-            expanded_offsets = torch.repeat_interleave(
+            _expand_varlen_rows_kernel[(decode_lens.shape[0] + 1,)](
                 global_seq_lens - decode_lens - query_start_loc,
                 decode_lens,
-                output_size=actual_expanded,
-            )
-            self.global_decode_seq_lens_buffer[:actual_expanded] = (
-                expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                query_start_loc,
+                self.global_decode_seq_lens_buffer,
+                None,  # token_to_req
+                decode_lens.shape[0],
+                use_offsets=True,
+                BLOCK_SIZE=1024,
             )
         self.global_decode_seq_lens_buffer[actual_expanded:num_decode_tokens] = 0
         return self.global_decode_seq_lens_buffer[:num_decode_tokens]
@@ -951,12 +1000,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self,
         decode_lens: torch.Tensor,
         decode_lens_cpu: torch.Tensor,
+        query_start_loc: torch.Tensor,
         num_decode_tokens: int,
     ) -> torch.Tensor:
         """Build request ids for flattened SM100 varlen rows."""
         indices = self.decode_indices_buffer[:num_decode_tokens]
         actual_expanded = int(decode_lens_cpu.sum().item())
         num_decodes = decode_lens.shape[0]
+        # request ids per row: arange[num_decodes] repeated decode_lens times
         indices[:actual_expanded] = torch.repeat_interleave(
             self.arange_buffer[:num_decodes],
             decode_lens,
@@ -1141,6 +1192,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_indices = self._build_varlen_decode_indices(
                     decode_lens=decode_lens,
                     decode_lens_cpu=decode_lens_cpu,
+                    query_start_loc=common_attn_metadata.query_start_loc[:num_decodes],
                     num_decode_tokens=num_decode_tokens,
                 )
 
