@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum
 from fractions import Fraction
 from functools import cached_property
-from math import prod
+from math import lcm, prod
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
@@ -215,6 +215,11 @@ class KVCacheSpec:
         if kernel_block_size == self.block_size:
             return 1
         return self.copy_with_new_block_size(kernel_block_size).page_size_bytes
+
+    @property
+    def prefix_replay_tokens(self) -> int:
+        """DeepSeek-V4.1 only: bounded replay. Currently only for DSV41 SWA."""
+        return 0
 
     @property
     def num_heads(self) -> int:
@@ -906,6 +911,22 @@ class KVCacheConfig:
         )
 
     @cached_property
+    def prefix_cacheable_group_ids(self) -> tuple[int, ...]:
+        """IDs of transferable groups eligible for hash-addressed stores."""
+        return tuple(
+            group_id
+            for group_id in self.transfer_group_ids
+            if self.kv_cache_groups[group_id].prefix_cacheable
+        )
+
+    @cached_property
+    def prefix_cacheable_groups(self) -> tuple[KVCacheGroupSpec, ...]:
+        """Transferable groups eligible for hash-addressed stores."""
+        return tuple(
+            self.kv_cache_groups[group_id] for group_id in self.prefix_cacheable_group_ids
+        )
+
+    @cached_property
     def transfer_group_index_by_layer(self) -> dict[str, int]:
         """Transfer-group tuple index for each participating layer."""
         return {
@@ -947,6 +968,41 @@ class KVCacheConfig:
             for group in self.kv_cache_groups
             for spec in group.kv_cache_specs.values()
         )
+
+    @property
+    def prefill_chunk_alignment(self) -> int:
+        """Token multiple that intermediate prefill chunks must end on.
+
+        The kpool indexer compresses ``kpool`` consecutive prompt tokens into
+        one cache slot, pooling only tokens of the *current* batch (the tail
+        ring carries a partial pool into decode, not into the next prefill
+        chunk). A chunk that starts mid-pool can never form that pool, so its
+        slot would stay unwritten for the request's lifetime. A circular-buffer
+        tail group marks that layout; the pool size is the compressed cache's
+        ``tokens_per_state``. Compressed caches that checkpoint partial state
+        across chunks (DeepSeek-V4) need no alignment and are not counted. 1
+        means no constraint.
+        """
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+        alignment = 1
+        # A circular-buffer tail group marks the GLM kpool layout: the
+        # compressed indexer cache pools `tokens_per_state` prompt tokens per
+        # slot without checkpointing partial pools across chunks, so chunks
+        # must end on pool multiples. (The old KpoolTailSpec carried the pool
+        # size as its block_size; upstream's tail ring carries the ring
+        # capacity instead, so read the pool size from the compressed cache.)
+        has_tail_ring = any(
+            group.manager_config.manager_cls is CircularBufferManager
+            for group in self.kv_cache_groups
+        )
+        if has_tail_ring:
+            for group in self.kv_cache_groups:
+                for spec in group.kv_cache_specs.values():
+                    tps = getattr(spec, "tokens_per_state", None)
+                    if isinstance(tps, int) and tps > 1:
+                        alignment = lcm(alignment, tps)
+        return alignment
 
     @property
     def has_mixed_precision_kv_cache(self) -> bool:

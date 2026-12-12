@@ -439,6 +439,18 @@ _MULTIMODAL_MODELS = {
         "vllm.models.glm5next",
         "Glm5NextForConditionalGeneration",
     ),
+    "Ernie5_5_MoeForCausalLM": (
+        "vllm.model_executor.models.ernie5_5.nvidia",
+        "Ernie5_5ForCausalLM",
+    ),
+    "Ernie5_5MoeMTPModel": (
+        "vllm.model_executor.models.ernie5_5.nvidia",
+        "Ernie5_5MTP",
+    ),
+    "Ernie5_5_MoeDSparkDraftModel": (
+        "vllm.model_executor.models.ernie5_5.nvidia",
+        "Ernie5_5DSparkForCausalLM",
+    ),
     "GraniteSpeechForConditionalGeneration": (
         "granite_speech",
         "GraniteSpeechForConditionalGeneration",

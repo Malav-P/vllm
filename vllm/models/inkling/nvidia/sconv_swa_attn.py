@@ -148,8 +148,8 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         # By default the attn-/mlp-output sconv streams are hidden-sharded:
         # each rank owns its H/tp chunk (the sublayer outputs are
         # reduce-scattered / all-gathered around the conv), so D is
-        # TP-invariant. With ``replicate_hidden``, each rank spreads the full
-        # hidden width over its local heads, so D grows with TP.
+        # TP-invariant. With ``replicate_hidden`` (Inkling2), each rank spreads
+        # the full hidden width over its local heads, so D grows with TP.
         self.num_kv_heads = num_kv_heads // tp_size
         hidden_per_head = hidden_size // (
             self.num_kv_heads if replicate_hidden else num_kv_heads

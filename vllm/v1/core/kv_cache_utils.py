@@ -859,14 +859,15 @@ def resolve_kv_cache_block_sizes(
         for group, block_size in zip(groups, group_block_sizes)
         if group.prefix_cacheable
     ] or group_block_sizes
+
     requested = cache_config.prefix_match_unit
     hash_block_size = requested if requested is not None else math.gcd(*hashing_sizes)
     if any(bs % hash_block_size != 0 for bs in hashing_sizes):
         raise ValueError(
-            f"Invalid prefix_match_unit={hash_block_size}; prefix-cacheable "
-            "KV cache group block sizes must be divisible by prefix_match_unit. "
+            f"Invalid prefix_match_unit={hash_block_size}; all participating KV "
+            f"cache group block sizes must be divisible by prefix_match_unit. "
             f"Got group block sizes={group_block_sizes}, "
-            f"prefix-cacheable={hashing_sizes}."
+            f"participating={hashing_sizes}."
         )
     prefix_alignments = {
         spec.tokens_per_state

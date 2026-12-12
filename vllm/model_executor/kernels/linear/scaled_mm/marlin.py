@@ -80,6 +80,13 @@ class MarlinFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # Non-block: callers must pass weight in (K, N) layout.
 
         # A loaded input_scale stays registered; weight-only Marlin ignores it.
+        if getattr(layer, "is_bmm", False):
+            # BMM layers (DeepSeek V4 `wo_a`) are consumed as raw block-fp8
+            # weight + weight_scale_inv by the attention einsum, never
+            # through apply_weights(); the Marlin repack would destroy them.
+            # Same exemption the deep_gemm and xpu kernels make.
+            return
+
         prepare_fp8_layer_for_marlin(layer, self.size_k_first)
 
     def apply_weights(

@@ -19,7 +19,10 @@ def _hc_prenorm_gemm_outputs(
         tf32_hc_prenorm_gemm,
     )
 
-    use_deep_gemm = is_deep_gemm_supported() or not use_tilelang_fallback
+    # use_tilelang_fallback=False prefers deep_gemm on archs that support it;
+    # deep_gemm's hyperconnection kernels assert on pre-Hopper GPUs, so the
+    # tilelang path is still taken there regardless of the flag.
+    use_deep_gemm = is_deep_gemm_supported()
     num_tokens = x.shape[0]
     n_splits = compute_mhc_num_splits(x.shape[1], num_tokens) if use_deep_gemm else 1
     out = torch.empty(
@@ -37,6 +40,13 @@ def _hc_prenorm_gemm_outputs(
     )
     if use_deep_gemm:
         tf32_hc_prenorm_gemm(x, fn, out, sqrsum, n_splits)
+    elif x.shape[1] != hc_mult * hidden_size:
+        # Broadcast entry: single-stream x projected by fn over hidden_size.
+        # The tilelang prenorm kernel only handles the flattened multi-stream
+        # input, so use a plain fp32 GEMM (first layer only).
+        x_f32 = x.float()
+        torch.matmul(x_f32, fn.t(), out=out[0])
+        torch.sum(x_f32 * x_f32, dim=-1, out=sqrsum[0])
     else:
         from vllm.model_executor.kernels.mhc.tilelang_kernels import (
             _HC_PRENORM_GEMM_TILELANG_KERNEL,

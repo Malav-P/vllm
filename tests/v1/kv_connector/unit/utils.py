@@ -359,8 +359,8 @@ def create_model_runner_output(
             finished_sending=finished_sending,
             finished_recving=finished_recving,
             invalid_block_ids=invalid_block_ids or set(),
-            kv_connector_worker_meta=kv_connector_worker_meta,
             failed_recving=failed_recving or set(),
+            kv_connector_worker_meta=kv_connector_worker_meta,
         )
     )
 

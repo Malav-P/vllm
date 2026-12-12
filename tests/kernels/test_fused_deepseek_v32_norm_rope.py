@@ -59,8 +59,10 @@ MODEL_CONFIGS = [
 MODEL_IDS = ["glm5.2", "dsv3.2"]
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.supports_fp8(),
-    reason="deepseek_v32 fused kernels require fp8 support",
+    # Below SM89 the kernels encode fp8 in software
+    # (vllm.v1.attention.ops.fp8_sm80), so any CUDA device can run them.
+    not current_platform.is_cuda(),
+    reason="deepseek_v32 fused kernels require CUDA",
 )
 
 

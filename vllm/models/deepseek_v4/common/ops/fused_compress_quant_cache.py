@@ -36,6 +36,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
+from vllm.v1.attention.ops.fp8_sm80 import _encode_e4m3fn_u8
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import _ON_GFX950
@@ -96,6 +97,11 @@ def compress_norm_rope_store_triton(
         if kv_cache.dtype == torch.float8_e4m3fn:
             kernel_kwargs.update(_plain_fp8_store_kwargs(kv_cache, fp8_scale))
             token_stride = kv_cache.stride(1)
+        elif kv_cache.dtype == torch.bfloat16:
+            # Plain-row bf16 cache (ERNIE-style bf16 KV): store the full roped
+            # row, skip the UE8M0 quant + scale area entirely.
+            kernel_kwargs["STORE_FULL_KV"] = True
+            token_stride = kv_cache.stride(1) * kv_cache.element_size()
     else:
         _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL(
             state_cache=state_cache,
@@ -156,7 +162,9 @@ def compress_norm_rope_store_triton(
         QUANT_BLOCK=quant_block,
         TOKEN_STRIDE=token_stride,
         SCALE_DIM=scale_dim,
-        KV_BLOCK_STRIDE=kv_cache.stride(0),
+        # Byte stride: the kernel byte-addresses the cache via a uint8
+        # pointer, and bf16 plain-row caches are 2-byte elements.
+        KV_BLOCK_STRIDE=kv_cache.stride(0) * kv_cache.element_size(),
         num_warps=num_warps,
         **kernel_kwargs,
         **pdl_kwargs,
@@ -205,8 +213,9 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     fp8_scale_ptr=None,
     STORE_PLAIN_FP8: tl.constexpr = False,
     PLAIN_FP8_MAX: tl.constexpr = 0.0,
+    STORE_FULL_KV: tl.constexpr = False,
 ):
-    """Fused compress → RMSNorm → FP8 quant (nope) → RoPE → bf16 store (rope).
+    """Fused compress → RMSNorm → RoPE → KV cache store.
 
     One program per token; early-exits for non-boundary positions.
 
@@ -215,7 +224,8 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
       [bs*576, +bs*8):   uint8 UE8M0 scales (7 real + 1 pad each)
 
     STORE_PLAIN_FP8 writes a plain per-tensor fp8 row instead, TOKEN_STRIDE
-    apart.
+    apart. STORE_FULL_KV writes a plain bf16 row (ERNIE-style bf16 KV);
+    non-rope pairs pass through the rotation unchanged.
     """
     token_idx = tl.program_id(0)
 
@@ -287,13 +297,14 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     kv_block_idx = kv_slot_idx // kv_cache_block_size
     kv_pos_in_block = kv_slot_idx % kv_cache_block_size
 
-    # Byte-addressed: the cache is uint8 (fp8_ds_mla) or float8 (plain rows).
+    # Byte-addressed: the cache is uint8 (fp8_ds_mla), float8 (plain fp8
+    # rows), or bf16 (plain full rows; strides passed as bytes).
     cache_block_ptr = (
         k_cache_ptr.to(tl.pointer_type(tl.uint8))
         + kv_block_idx.to(tl.int64) * KV_BLOCK_STRIDE
     )
     fp8_ptr = cache_block_ptr + kv_pos_in_block * TOKEN_STRIDE
-    if STORE_PLAIN_FP8:
+    if STORE_PLAIN_FP8 or STORE_FULL_KV:
         # Round to bf16 first, as V4.1 does with its bf16 latent.
         rope_store_plain_kv_row(
             normed.to(tl.bfloat16).to(tl.float32),
@@ -303,7 +314,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
             fp8_ptr.to(tl.pointer_type(k_cache_ptr.dtype.element_ty)),
             fp8_scale_ptr,
             COMPRESS_RATIO,
-            STORE_FP8=True,
+            STORE_FP8=STORE_PLAIN_FP8,
             FP8_MAX=PLAIN_FP8_MAX,
         )
         return
@@ -316,7 +327,8 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     NOPE_HEAD_DIM: tl.constexpr = HEAD_SIZE - ROPE_HEAD_DIM  # 448
     HALF_ROPE: tl.constexpr = ROPE_HEAD_DIM // 2  # 32
 
-    # FP8 UE8M0 quant: cast fp32 → bf16 → fp32 before quant to match reference.
+    # FP8 UE8M0 quant: cast fp32 → bf16 → fp32 before quant to match
+    # reference.
     N_QUANT_BLOCKS: tl.constexpr = TRITON_BLOCK_SIZE // QUANT_BLOCK
     N_NOPE_BLOCKS: tl.constexpr = NOPE_HEAD_DIM // QUANT_BLOCK  # 7
     INV_FP8_MAX: tl.constexpr = 1.0 / FP8_MAX
@@ -333,8 +345,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     inv_scales_col = tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
     x_scaled = quant_2d * inv_scales_col
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+    x_uint8 = _encode_e4m3fn_u8(x_clamped)
     x_uint8_flat = tl.reshape(x_uint8, (TRITON_BLOCK_SIZE,))
 
     nope_mask = block < NOPE_HEAD_DIM
@@ -535,9 +546,10 @@ def _finalize_norm_rope_quant_store_sparse_attn(
     fp8_scale_ptr=None,
     STORE_PLAIN_FP8: tl.constexpr = False,
     PLAIN_FP8_MAX: tl.constexpr = 0.0,
+    STORE_FULL_KV: tl.constexpr = False,
 ):
     """Stage 2: read compressed_kv[512] from scratch buffer, then
-    RMSNorm + FP8 quant (nope) + RoPE + bf16 store, or a plain fp8 row
+    RMSNorm + FP8 quant (nope) + RoPE + bf16 store, or a plain fp8/bf16 row
     """
     token_idx = tl.program_id(0)
     slot_id = tl.load(slot_mapping_ptr + token_idx)
@@ -568,7 +580,7 @@ def _finalize_norm_rope_quant_store_sparse_attn(
         + kv_block_idx.to(tl.int64) * KV_BLOCK_STRIDE
     )
     fp8_ptr = cache_block_ptr + kv_pos_in_block * TOKEN_STRIDE
-    if STORE_PLAIN_FP8:
+    if STORE_PLAIN_FP8 or STORE_FULL_KV:
         # Round to bf16 first, as V4.1 does with its bf16 latent.
         rope_store_plain_kv_row(
             normed.to(tl.bfloat16).to(tl.float32),
@@ -578,7 +590,7 @@ def _finalize_norm_rope_quant_store_sparse_attn(
             fp8_ptr.to(tl.pointer_type(k_cache_ptr.dtype.element_ty)),
             fp8_scale_ptr,
             COMPRESS_RATIO,
-            STORE_FP8=True,
+            STORE_FP8=STORE_PLAIN_FP8,
             FP8_MAX=PLAIN_FP8_MAX,
         )
         return
@@ -590,6 +602,7 @@ def _finalize_norm_rope_quant_store_sparse_attn(
 
     NOPE_HEAD_DIM: tl.constexpr = HEAD_SIZE - ROPE_HEAD_DIM
     HALF_ROPE: tl.constexpr = ROPE_HEAD_DIM // 2
+
     N_QUANT_BLOCKS: tl.constexpr = TRITON_BLOCK_SIZE // QUANT_BLOCK
     N_NOPE_BLOCKS: tl.constexpr = NOPE_HEAD_DIM // QUANT_BLOCK
     INV_FP8_MAX: tl.constexpr = 1.0 / FP8_MAX
@@ -603,7 +616,7 @@ def _finalize_norm_rope_quant_store_sparse_attn(
     x_scaled = quant_2d * tl.reshape(inv_scales, (N_QUANT_BLOCKS, 1))
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
     x_uint8 = tl.reshape(
-        x_clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        _encode_e4m3fn_u8(x_clamped),
         (TRITON_BLOCK_SIZE,),
     )
     tl.store(fp8_ptr + block, x_uint8, mask=block < NOPE_HEAD_DIM)
@@ -612,7 +625,9 @@ def _finalize_norm_rope_quant_store_sparse_attn(
     max_encoded: tl.constexpr = 254.0 if SANITIZE_CACHE_NANS else 255.0
     encoded = tl.maximum(tl.minimum(exponents + 127.0, max_encoded), 0.0)
     tl.store(
-        scale_ptr + scale_idx, encoded.to(tl.uint8), mask=scale_idx < N_NOPE_BLOCKS
+        scale_ptr + scale_idx,
+        encoded.to(tl.uint8),
+        mask=scale_idx < N_NOPE_BLOCKS,
     )
     tl.store(scale_ptr + N_NOPE_BLOCKS, tl.zeros((), dtype=tl.uint8))
 
@@ -665,6 +680,10 @@ def _launch_two_stage_sparse_attn_compressor(
     if kv_cache.dtype == torch.float8_e4m3fn:
         plain_kwargs = _plain_fp8_store_kwargs(kv_cache, fp8_scale)
         token_stride = kv_cache.stride(1)
+    elif kv_cache.dtype == torch.bfloat16:
+        # Plain-row bf16 cache: full roped row, no UE8M0 scale area.
+        plain_kwargs = {"STORE_FULL_KV": True}
+        token_stride = kv_cache.stride(1) * kv_cache.element_size()
     num_splits = _pick_compress_num_splits(num_actual, compress_ratio, head_dim)
     head_tile = head_dim // num_splits
     scratch = compress_scratch[:num_actual]
@@ -706,7 +725,7 @@ def _launch_two_stage_sparse_attn_compressor(
         QUANT_BLOCK=quant_block,
         TOKEN_STRIDE=token_stride,
         SCALE_DIM=scale_dim,
-        KV_BLOCK_STRIDE=kv_cache.stride(0),
+        KV_BLOCK_STRIDE=kv_cache.stride(0) * kv_cache.element_size(),
         SANITIZE_CACHE_NANS=_ON_GFX950,
         **plain_kwargs,
     )
@@ -975,8 +994,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
 
     x_scaled = result_bf16 * inv_scale
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    x_fp8 = x_clamped.to(tl.float8e4nv)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+    x_uint8 = _encode_e4m3fn_u8(x_clamped)
 
     tl.store(fp8_ptr + block, x_uint8, mask=mask)
 

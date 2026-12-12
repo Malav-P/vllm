@@ -1,0 +1,326 @@
+# all-models-unified merge notes (Stage 0, 2026-12-11)
+
+Branch: `all-models-unified` = ab18334a4f (upstream main 2026-11-21) + merge of trunk
+`all-models-a100` @ df5b2fee84. Conflict policy: take upstream-new for churn, keep
+trunk customs, port where upstream refactored the home away.
+
+## Deferred verification items (post-merge, pre-GPU-gate)
+
+1. **TRITON_MLA_SPARSE_DSV4 warmup**: sparse_mla_triton_warmup.py deleted by upstream
+   (#50175 migration). Backend enum entry kept in registry.py (union). Check whether
+   deepseek_v4/ampere path needs an explicit warmup registration somewhere in the new
+   warmup tree (flashinfer_sparse_mla_warmup.py frozenset lacks the string).
+2. **spec_decode_rejection_warmup + fa4_cutedsl_warmup calls** dropped from
+   kernel_warmup.py sequence (upstream replaced region). spec_decode_rejection_warmup.py
+   module still in tree, uncalled. Verify glm53flash MTP3 / spec-decode boots warm
+   (rejection-sampling kernel compile). Re-add call if boot misses it.
+3. **dsv4 nvidia finalize_mega_moe_weights hook dropped**: upstream fuses shared
+   experts at construction (has_fused_shared_experts), no post-load hook on nvidia.
+   Verify DeepSeek-V4-Flash A100 boots with sane outputs.
+4. **offloading/scheduler.py SWA-reachability custom dropped** (upstream rewrote file;
+   is_store_reachable_swa_chunk gone). Only matters if the offloading kv-connector is
+   ever enabled. PD serves use nixl; k5r1n5 uses external LMCache.
+5. **VLLM_MARLIN_INPUT_DTYPE removed upstream** (ff9b7d3ae3, "rely on Humming").
+   Any A100 serve needing int8-activation Marlin must move to
+   `--quantization humming` + VLLM_HUMMING_INPUT_QUANT_CONFIG. envs.py entry NOT
+   re-added (upstream's removed-vars map errors informatively).
+6. **mooncake store/coordinator.py participates_in_prefix_caching skip**: upstream
+   split mooncake into sibling packages (d74e22b08e); port the group-skip hunk to the
+   new coordinator location if mooncake store connector is used.
+7. **chat_utils reasoning_content fallback**: file moved to renderers/ (c1692c85f1).
+   Port the `reasoning = message.get("reasoning_content")` fallback to the new
+   _parse_chat_message_content home.
+8. **Glm5NextMTPModel in llm_base_proposer**: V1 spec-decode proposer deleted upstream
+   (#63373). Upstream speculative.py now handles Glm5Next MTP config itself (we took
+   upstream's version). Verify registry contains Glm5NextMTPModel arch.
+9. **gpu_model_runner num_blocks kwarg**: V1 runner deleted (#63373). Find the v2
+   runner's equivalent call site (vllm/v1/worker/gpu/) and port
+   `num_blocks=self.kv_cache_config.num_blocks` if the kwarg still exists.
+10. **V1 block_table.py jit_warmup import renames**: V1-only file, deleted. v2 runner
+    has its own block table — check nothing imported the V1 one.
+
+## Resolution decisions worth remembering
+
+- platforms/interface.py: kept upstream's backend_block_alignment * then applied
+  custom indexer_align on top (both alignments compose via successive cdiv).
+- glm5next reorganized upstream into common/ (model+mtp shared); trunk's
+  nvidia-only __init__ replaced wholesale (O).
+- deepseek_v4/nvidia/model.py: dropped trunk's finalize_mega_moe_weights call (see 3).
+- marlin.py: kept upstream body + is_bmm exemption from 716f3c1af9 (DSV4 wo_a BMM
+  layers must not be repacked); input_dtype dance NOT kept (upstream removed feature).
+- kda.py / fused_eh_norm / flashinfer docstrings: upstream switched to single-backtick
+  ruff style — always take ours on pure quote-style hunks.
+
+## dsv32/common/kernels.py — SM80 fp8 cast graft (resolved)
+- All 10 hunks = O (upstream structure: po2 tile_scale, SKIP_MLA_SCALE,
+  shuffled-layout cache views, uint8->fp8 typed stores).
+- Trunk custom preserved via new `_to_fp8(x, USE_FNUZ)` jit helper:
+  routes value casts through fp8_sm80 `_encode_fp8_u8` + bitcast back to
+  the typed dtype. SM80 CUDA cannot emit fp8e4nv converts; encoder is
+  byte-exact everywhere. Applied at 8 cast sites; removed 2 dead
+  kernel-body `fp8_dtype` locals.
+- Smoke item: dsv32 fused_norm_rope / fused_q on A100 (SM80) must compile.
+
+## dsv4/common/ops/cache_utils.py — resolved (3 hunks)
+- H1/H3 = O: upstream's kernel_launcher classes (DequantizeAndGatherKCache,
+  CombineTopkSwaIndices) supersede trunk's raw-launch functions + static
+  warmup-variant lists. _hf_config_int/_scheduler_config_int had no users.
+- H2 composed: trunk's bf16-KV gather guard (k_cache.dtype != uint8 ->
+  gather_k_cache_bf16) kept, retargeted to the upstream launcher.
+- SM80 graft: class-kernel decode now `_decode_fp8_f32(x_uint8, use_fnuz)`
+  (upstream bitcast+`.to(f32)` needs SM89+). Encode site already used
+  `_encode_fp8_u8` (auto-merged).
+- DEFERRED: upstream's config-derived combine-topk-swa warmup must cover
+  ERNIE 5.5 Flash (compress_ratio=1, index_topk=2048) — trunk had an
+  explicit variant after a mid-serve JIT spike on 4x A100 (job 5669194).
+  Note upstream dispatch computes TOP_K=0 when compress_ratio==1; verify
+  ERNIE's runtime compile keys are warmed. Smoke on A100 before slot.
+
+## dsv4/common/ops/fused_compress_quant_cache.py — resolved (8 hunks, composed)
+- Three cache modes reconciled on upstream's structure:
+  fp8_ds_mla (UE8M0 quant path) / plain fp8 rows (upstream
+  STORE_PLAIN_FP8) / plain bf16 rows (trunk STORE_FULL_KV, ERNIE bf16 KV).
+- bf16 graft: dispatch elif on bfloat16 sets STORE_FULL_KV + byte
+  token_stride; kernels keep STORE_FULL_KV param (default False); the
+  plain-row early-return now fires for either flag with
+  STORE_FP8=STORE_PLAIN_FP8 (rope_store_plain_kv_row already had the
+  bf16 store branch). KV_BLOCK_STRIDE passed as bytes
+  (stride * element_size) at the two byte-addressed launch sites; the
+  mxfp4/class-launcher site (native-typed pointer) unchanged.
+- Unwrapped trunk's auto-merged `if STORE_FULL_KV:` if/else wrappers in
+  both kernel bodies (dead after the early-return); kept trunk's
+  `_encode_e4m3fn_u8` in the quant path (SM80-safe, supersedes ours'
+  `.to(tl.float8e4nv)`).
+- Trunk's mxfp4 dispatch elif dropped (class launcher takes use_fp4_cache).
+- Smoke item: ERNIE bf16-KV compressor store on A100 + fp8_ds_mla path
+  unchanged vs trunk (regression check vs trunk numbers).
+
+## vllm/transformers_utils/configs/__init__.py (4 hunks -> ours + graft)
+
+Upstream ab18334a4f deleted a batch of local config modules (granite4_vision,
+hy_v3, step3p5, qianfan_ocr, qwen3_5*, qwen4_exp*, vllm/models/inkling/configs.py)
+because those classes moved into HF Transformers proper (registered via its own
+_CONFIG_REGISTRY). Trunk's registry entries pointing at those modules were
+dropped with the modules.
+
+Grafted from theirs (modules survived the merge as trunk-only additions):
+- Ernie5_5Config -> vllm.transformers_utils.configs.ernie5_5
+- Glm5NextConfig / Glm5NextTextConfig / Glm5NextVisionConfig -> ...glm5_next
+
+Dropped theirs entries for modules deleted upstream: Granite4VisionConfig,
+HYV3Config, Step3p5Config, QianfanOCR*, Qwen3ASR/Next/4Exp/3_5*,
+Inkling(1)Model/Audio/Vision/MMConfig.
+
+
+## vllm/v1/attention/backends/mla/indexer.py (17 hunks)
+
+The base (8600db5dff) already carried `split_indexer_prefill_chunks` (module
+level) and `_build_varlen_decode_indices`; upstream ab18334a4f refactored both
+away (method `_split_indexer_prefill_chunks`; fused
+`_indexer_decode_metadata_kernel` in PrepareUniformDecodeKernel replaces the
+repeat_interleave indices build). Trunk's copies were IDENTICAL to base
+(diff-verified) -> no trunk customs lost.
+
+Resolution: 1=U (import union: has_deep_gemm + get_paged_mqa_page_sizes +
+is_deep_gemm_supported), 2-17=O.
+
+Kept trunk custom via relocation: `_expand_varlen_rows_kernel` (SM80 flattened
+varlen decode: replaces repeat_interleave+add+arange, kills a per-step D2H
+sync). Trunk had it at module level between the uniform-decode jit kernel and
+its launcher-class methods; upstream wrapped that kernel in
+PrepareUniformDecodeKernel, so the def was re-inserted at module level AFTER
+the class (before DeepseekV32IndexerBackend). Its call sites in
+`_prepare_decode_tensors` (x2) and `_prepare_global_decode_seq_lens` (incl.
+the tail-zeroing `buffer[actual_expanded:num_decode_tokens] = 0` CUDA-graph
+stability fix) auto-merged cleanly.
+
+KpoolTailBackend layout: ours BLHNC — upstream #57169 redesigned the GLM-5.3
+kpool tail to the generic packed KV layout (CircularBufferSpec + speculative
+ring slots); trunk's LBHNC predates it.
+
+Dropped theirs' runtime `kernel_block_size` mismatch subsampling (prefill
+`indexer_block_table = block_table[:, ::factor] // factor` + decode
+`indexer_decode_block_table_buffer`): old-signature duplicate of ours'
+restructured prefill block (which passes raw block_table to the new
+get_compressed_slot_mapping with local_slot_mapping/dcp args). Upstream's
+per-layer block-size selection (RFC #42449, worker/utils.py
+get_kv_cache_layer_configs) should make kv_cache_spec.block_size always a
+supported kernel size.
+
+DEFERRED A100 smoke items:
+- GLM-5.3-Flash kpool tail boots with upstream's packed layout + MTP3 ring
+  slots (combo4k config) — layout changed LBHNC->BLHNC.
+- Verify indexer-layer kv_cache_spec.block_size comes out as a supported
+  kernel size for the kpool tail (no runtime mismatch like trunk guarded).
+- SM80 decode path: supports_varlen=False -> `_prepare_global_decode_seq_lens`
+  + `_prepare_decode_tensors` with `_expand_varlen_rows_kernel`; confirm
+  `_indexer_decode_metadata_kernel` (supports_varlen path) is NOT taken on
+  SM80 and the else-branch buffers behave under CUDA graph replay.
+
+
+## DU files (upstream deleted + relocated, trunk modified) — all resolved
+
+- vllm/entrypoints/chat_utils.py: PORTED trunk's 5-line `reasoning_content`
+  fallback into vllm/renderers/chat_utils/chat_message.py (upstream's new
+  home of _parse_chat_message_content). Old path git rm'd.
+- vllm/v1/spec_decode/llm_base_proposer.py: trunk's Glm5NextMTPModel addition
+  to the model_returns_tuple architecture set SUPERSEDED — upstream redesigned
+  spec decode (vllm/v1/worker/gpu/spec_decode/, method-based) and
+  "glm5_next_mtp" is a first-class MTPModelTypes method. Deletion accepted.
+  DEFERRED smoke: GLM-5.3-Flash MTP3 (combo4k) via the new spec-decode path.
+- vllm/v1/worker/gpu_model_runner.py: trunk's `num_blocks=` kwarg for
+  KVBlockZeroer already present in vllm/v1/worker/gpu/model_runner.py:907.
+  Deletion accepted.
+- mooncake/store/coordinator.py: trunk's participates_in_prefix_caching skip
+  SUPERSEDED — upstream's prefix_lookup_groups() (kv_cache_interface.py:817)
+  already filters `if not g.prefix_cacheable: continue`, and the coordinator
+  moved to mooncake_store/coordinator.py. Deletion accepted.
+- vllm/v1/worker/block_table.py: trunk's 61+/42- delta vs base is exactly the
+  intermediate jit_warmup modernization (VllmTritonJitKernel/kernel_launcher/
+  warmup_inputs); upstream's vllm/v1/worker/gpu/block_table.py is the further
+  evolution of the same refactor. No trunk customs. Deletion accepted.
+- tests/kernels/test_mhc_kernels.py: trunk's 225-line ROCm aiter fallback test
+  additions all present in upstream's tests/kernels/mhc/test_mhc_kernels.py
+  under the renamed API (MHCPreDelayedOp, HAS_AITER_MHC_FUSED_POST_PRE_...).
+  Deletion accepted.
+
+
+## tests/v1/core/test_kv_cache_utils.py (4 hunks: O,O,U-minus-dead-imports,O)
+
+BIG FINDING: trunk's GLM-5.3-Flash mamba-MLA hybrid slot-sharing suite
+(_glm5_like_kv_cache_spec family, _glm5_next_tensor_layout,
+_pool_bytes_per_block-per-MLA-page, PP projections) tests an implementation
+that is GONE from the merged tree. Upstream split kv_cache_utils into
+kv_cache_planning.py + kv_cache_config_builder.py and reimplemented GLM-5.3
+via the generic packed KV layout (#57169: CircularBufferSpec tail +
+speculative ring slots, page_size_padded promotion). Trunk's
+_glm5_next_tensor_layout exists in NO merged module.
+
+DEFERRED (top smoke priority for glm53-flash on A100):
+- KV-cache capacity / num_blocks / max concurrency for the combo4k config
+  under upstream's generic layout vs trunk's slot sharing — memory
+  efficiency WILL differ (trunk aliased mamba states into MLA slot tensors).
+- KpoolTailSpec semantics replaced by CircularBufferSpec: verify tail ring
+  behavior with MTP3 rejected-draft redo (test coverage exists upstream in
+  test_kpool_tail_slot_mapping.py under the new API).
+
+
+## Remaining test files + Dockerfile
+
+- tests/v1/core/test_contiguous_kv_packing.py: 4xO — pure
+  participates_in_prefix_caching -> prefix_cacheable rename churn.
+- tests/multimodal/test_video.py: 7xO — upstream inlined
+  glm_sample_frame_indices as Glm5NextVideoBackend._sample_frame_indices,
+  added GLMGASamplingCaps (GHSA-58v5-2m8f-94pr) regressions, dropped pyav
+  codec param, added ClefOmni backend.
+- tests/v1/attention/test_sparse_mla_backends.py: 7xO — upstream
+  SparseMLAIndexGroup machinery replaces trunk's flashinfer-module
+  monkeypatching; +ROCm gfx942 regression, +trtllm-gen grid-limit test.
+- tests/v1/core/test_prefix_caching.py: PORTED trunk's
+  test_estimate_cached_tokens_skips_non_participating_groups from
+  KpoolTailSpec to CircularBufferManager.layer_config(AttentionSpec) with
+  new_kv_cache_group/_swa_layer helpers. If this test FAILS at Stage-1 run
+  time, trunk's estimate_cached_tokens cross-group-min fix was lost in the
+  merge and must be re-ported to kv_cache_manager.
+- docker/Dockerfile: 2xO — upstream's `flashinfer download-kernels` flow
+  replaces trunk's pinned 0.6.18 release-wheel install (which had explicit
+  TARGETARCH x86_64/aarch64 handling). DEFERRED to Stage 2 (multi-arch
+  buildx): verify flashinfer kernels land for both platforms; re-add a pin
+  only if smoke shows a version regression.
+
+
+
+## nixl/PD block (final 8 files) — 2026-12-12
+
+ALL resolved OURS, and all 8 files are byte-identical to upstream ab18334a4f
+after cleanup. Key finding: trunk's entire PD/kv-connector custom surface was
+upstreamed into vLLM proper and is present at ab18334a4f in evolved form:
+- utils.py: clip_ssm_state_blocks + _failed_recving_pending auto-merge looked
+  like trunk customs but exist in HEAD; an auto-merge had duplicated
+  clip_ssm_state_blocks (two identical defs) — deduped. Hunk 3 docstring: code
+  body implements ours' (req_id, block_id_groups, is_full_table) contract
+  (yield_req_data yields True/False; base_scheduler.py:490 discards it).
+- v1/base.py (6xO): ours = evolved API (sleep/wake hooks, may_load_async,
+  tier accounting).
+- base_scheduler.py (5xO): verified each: g.prefix_replay_tokens moved to
+  group level (scheduler.py:335, mooncake same); num_reprefillable_tokens
+  property whose docstring mandates consumers use it;
+  request.skip_reading_external_kv exists (request.py:364).
+- metadata.py (5xO): ours = NIXL_CONNECTOR_VERSION 17 (region pairing v16,
+  registration generation, covered_sub_blocks); theirs = v14.
+- stats.py (8xO): ours adds num_declined_expired_reads (consumer-side lease
+  expiry view), pairs with metadata v17.
+- push_worker.py (9xO): theirs' multi-producer notification counting
+  (consumer_notification_counts_by_req, expected_notifs = pp_size *
+  producers_per_consumer) is in ours at _get_new_notifs (push_ours.py:873) —
+  same comments, refactored. Hunk 8 superseded.
+- pull_worker.py (18xO): theirs' record_kv_expired_req path superseded by
+  ours' _is_remote_read_expired + record_declined_expired_read; region
+  mapping (_apply_prefix_caching_by_region, region_blocks_to_zero) all in
+  ours under the per-PP-stage _remote_stages/_RegionPairs reimplementation.
+  NOTE: resolve.py all-O left 3 duplicated lines at a hunk boundary (hunk 5/6
+  overlap, unclosed paren) — fixed by hand; file then byte-identical to ours.
+- base_worker.py (83xO): after resolution the file had 19 diff lines vs
+  pristine ours — auto-merged trunk leftovers in common regions, all dead
+  under upstream's redesign: (a) inline backend_name folding block (superseded
+  by _compat_backend_name()), (b) 8 lines of dst_region_* dict bookkeeping
+  (attributes no longer exist; the _remote_stages/pairs design replaced the
+  flat dst_* maps). Replaced file with pristine ours. Trunk-only symbols
+  absent from HEAD (_uses_dense_virtual_transfer_pages, _tensor_byte_span_end,
+  _requires_layer_name_routing, _tracks_region_layers) are superseded:
+  layer-name routing == upstream v16 region_members pairing (base_worker
+  HEAD:594-650), dense-page check == check_compressed_kernel_split (HEAD:32).
+
+## Post-conflict fixes (2026-12-12)
+
+- tests/v1/kv_connector/unit/utils.py: union had duplicated
+  failed_recving= kwarg in KVConnectorOutput ctor — removed the tail one.
+- tests/v1/core/test_prefix_caching.py: stray graft
+  `assert last_req_hit(retention=0, pin=True)` appended to upstream's
+  test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group (helper
+  lives in trunk's mamba tests) — removed.
+- tests/v1/core/test_prefix_caching.py port update: FullAttentionSpec does
+  not exist upstream; plain AttentionSpec + bare new_kv_cache_group defaults
+  to FullAttentionManager. Ported test PASSES (upstream
+  prefix_lookup_groups filter confirmed live).
+- vllm/v1/kv_cache_interface.py prefix_cacheable_group_ids: auto-merge let
+  trunk's `kv_cache_spec.participates_in_prefix_caching` leak into a common
+  region — KVCacheGroup has no kv_cache_spec attr; fixed to HEAD's
+  `group.prefix_cacheable`. (Found via A/B test failure diff.)
+- tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py: Mock(spec=)
+  needed upstream's new connector methods stubbed:
+  get_loaded_kv_cache_group_ids -> (), get_external_cache_hit_sources ->
+  None. 16/16 pass.
+- tests/v1/core/test_kpool_align_chunk_split.py: PORTED from
+  KpoolTailSpec/KVCacheGroupSpec/FullAttentionSpec to
+  CircularBufferManager.layer_config(AttentionSpec ring) + new_kv_cache_group
+  + MLAAttentionSpec(tokens_per_state=kpool). Behavior tests
+  (_pool_aligned_split / _align_external_computed_tokens) needed no change —
+  scheduler methods and signatures survived upstream intact. 16/16 pass.
+  prefill_chunk_alignment now derives pool size from the compressed cache's
+  tokens_per_state when a CircularBufferManager group marks the layout.
+
+## Test-gate results (login node, inkling2-small/.venv, PYTHONPATH override)
+
+- py_compile (python3.12): vllm/ and tests/ trees — clean.
+- 4-file CPU suite: test_kv_load_failure_recovery 16/16,
+  test_output_aggregator all pass, test_prefix_caching +
+  test_kv_cache_utils: failures are IDENTICAL to pristine HEAD on this node
+  (no GPU -> current_platform inference fails; hisparse/device-dependent
+  tests) except two merge regressions, both fixed (see above).
+- Full tests/v1/core + tests/v1/kv_connector/unit A/B vs HEAD: (results
+  appended below when background runs finish)
+
+## Environment notes
+
+- /tmp/showconf.py + /tmp/resolve.py were scrubbed between sessions —
+  recreated this session; resolve.py all-O can duplicate lines at hunk
+  boundaries where ours' hunk context overlaps the next hunk — ALWAYS diff
+  the resolved file against pristine ours (`git show HEAD:<file>`) when the
+  resolution is all-O.
+- Login node python3 is 3.6.8; python3.12 has no pip. Use
+  /misc/nobackup10/halo/inference/compute/inkling2-small/.venv/bin/python
+  (3.12.5, pytest 9.2.0, torch 2.13.0+cu130) with PYTHONPATH=<worktree>.
+- Throwaway A/B worktree at /tmp/head-check (detached at ab18334a4f).
+- k6-li2: arm login node available for Stage 2 aarch64-side checks (user
+  provided 2026-12-12).

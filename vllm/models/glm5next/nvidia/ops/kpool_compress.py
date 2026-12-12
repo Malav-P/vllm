@@ -22,6 +22,21 @@ from vllm.v1.attention.ops.common import pack_ue8m0_x4
 INDEX_HEAD_DIM = 128
 
 
+# SM80 (A100) Triton cannot emit float8_e4m3fn (fp8e4nv) stores; that cvt needs
+# SM89+. We synthesize the correct e4m3fn bytes via fp8e4b15, which shares the
+# 1-4-3 fp8 layout but uses exponent bias 15 vs e4m3fn's bias 7. The 8-bit bias
+# difference means the SAME byte read as e4m3fn is 2**8 = 256x the e4b15 value:
+#     e4m3fn_bits(v) == e4b15_bits(v / 256)
+# so scaling by 1/256 before the e4b15 cast lands byte-exact e4m3fn values (the
+# 8-bit bias shift aligns the normal AND subnormal ranges of the two formats).
+# Callers pre-clamp x to [-448, 448] (e4m3fn max), so v/256 in [-1.75, 1.75]
+# stays in e4b15's normal range: no spurious saturation, and the NaN code
+# (0x7F) is never produced. Do NOT pass unscaled/unclamped values here.
+@triton.jit
+def _to_fp8_u8(x):
+    return (x * (1.0 / 256.0)).to(tl.float8e4b15).to(tl.uint8, bitcast=True)
+
+
 # Hadamard-128 rotation
 
 
@@ -103,7 +118,9 @@ def _fwht_quant_kernel(
     scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / 448.0))))
     y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
 
-    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    # y is clamped to [-448, 448]; _to_fp8_u8 emits byte-exact e4m3fn (see note).
+    y_u8 = _to_fp8_u8(y)
+    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y_u8, mask=rmask[:, None])
     tl.store(sout_ptr + rows, scale, mask=rmask)
 
 
@@ -124,14 +141,16 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     assert q.dtype == torch.bfloat16
     assert q.is_contiguous()
     n_rows = q.shape[0]
-    q_fp8 = torch.empty((n_rows, 128), dtype=torch.float8_e4m3fn, device=q.device)
+    q_fp8_buf = torch.empty((n_rows, 128), dtype=torch.uint8, device=q.device)
     q_scale = torch.empty((n_rows, 1), dtype=torch.float32, device=q.device)
     if n_rows == 0:
-        return q_fp8, q_scale
+        return q_fp8_buf.view(torch.float8_e4m3fn), q_scale
     BLOCK_R = 32
     grid = (triton.cdiv(n_rows, BLOCK_R),)
-    _fwht_quant_kernel[grid](q, q_fp8, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2)
-    return q_fp8, q_scale
+    _fwht_quant_kernel[grid](
+        q, q_fp8_buf, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2
+    )
+    return q_fp8_buf.view(torch.float8_e4m3fn), q_scale
 
 
 # Fused pool compression and cache write.
@@ -247,7 +266,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
             + S_OFFSET_NBYTES_IN_PAGE // 4
             + loc_token_offset_in_page
         )
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        tl.store(buf_fp8_ptr + out_k_offsets, _to_fp8_u8(quantized), mask=mask)
         if MX_SCALE:
             tl.store(
                 buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
@@ -260,7 +279,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
     if RETURN_COMPRESSED:
         tl.store(
             compressed_k_ptr + row * HEAD_DIM + offs,
-            quantized,
+            _to_fp8_u8(quantized),
             mask=offs < HEAD_DIM,
         )
         tl.store(compressed_scale_ptr + row, scale)
@@ -332,7 +351,7 @@ def kpool_compress_and_write_cache(
             )
         return None
 
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf  # already uint8; kernel stores via _to_fp8_u8
     buf_fp32 = buf.view(torch.float32)
     mx_scale = write_cache and mqa_logits_use_mx_scales()
     # bytes per page (last dim of kv_cache) viewed as uint8
@@ -342,7 +361,7 @@ def kpool_compress_and_write_cache(
     if return_compressed:
         compressed_k = torch.empty(
             (slot_k.shape[0], head_dim),
-            dtype=torch.float8_e4m3fn,
+            dtype=torch.uint8,
             device=slot_k.device,
         )
         compressed_scale = torch.empty(
@@ -382,7 +401,7 @@ def kpool_compress_and_write_cache(
     )
 
     if return_compressed:
-        return compressed_k, compressed_scale
+        return compressed_k.view(torch.float8_e4m3fn), compressed_scale
     return None
 
 
@@ -617,7 +636,9 @@ def _kpool_decode_update_batched_kernel(
                 + S_OFFSET_NBYTES_IN_PAGE // 4
                 + loc_token_offset_in_page
             )
-            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            tl.store(
+                buf_fp8_ptr + out_k_offsets, _to_fp8_u8(quantized), mask=dim_mask
+            )
             if MX_SCALE:
                 tl.store(
                     buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
@@ -703,10 +724,10 @@ def kpool_decode_update_and_maybe_write_cache_batched(
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf  # already uint8; kernel stores via _to_fp8_u8
     buf_fp32 = buf.view(torch.float32)
 
-    # The kernel indexes the int tensors as ``req * next_n + t`` (row-major),
+    # The kernel indexes the int tensors as `req * next_n + t` (row-major),
     # so they must be contiguous. Callers pass either a view of a contiguous
     # slice or a freshly scattered tensor, making these no-ops; the calls guard
     # against a future caller handing over a strided view.

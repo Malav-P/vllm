@@ -36,6 +36,11 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
     "kolibri1": (120,),
 }
 
+# KV page sizes (in cache entries) supported by the paged-MQA logits kernels
+# (fp8_fp4_paged_mqa_logits / get_paged_mqa_logits_metadata). Larger storage
+# blocks must be virtually split into one of these page sizes.
+PAGED_MQA_PAGE_SIZES = (32, 64)
+
 
 def get_paged_mqa_page_sizes() -> tuple[int, ...]:
     """KV page sizes (in cache entries) the paged-MQA logits kernels take (only

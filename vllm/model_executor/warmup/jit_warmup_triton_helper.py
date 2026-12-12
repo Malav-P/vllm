@@ -7,7 +7,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property, update_wrapper
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
@@ -202,6 +202,10 @@ class TritonWarmupTensor:
     strides: tuple[int, ...] | None = None
     init: Any = 0
     ptr_range_bytes: int = 0
+
+    def view(self, dtype: Any) -> "TritonWarmupTensor":
+        """Byte-preserving dtype reinterpretation, like torch.Tensor.view."""
+        return replace(self, dtype=dtype)
 
     def data_ptr(self) -> int:
         return 0 if self.aligned else 1

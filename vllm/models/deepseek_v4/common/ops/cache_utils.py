@@ -36,8 +36,9 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
-from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.import_utils import is_cutedsl_supported
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.ops.fp8_sm80 import _decode_fp8_f32, _encode_fp8_u8
 
 
 @triton.jit
@@ -135,12 +136,8 @@ def quantize_and_insert_k_kernel(
             x_scaled = x / scale
             x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
 
-            # Convert to fp8 (FNUZ on gfx942, OCP elsewhere), then bitcast to uint8.
-            if use_fnuz:
-                x_fp8 = x_clamped.to(tl.float8e4b8)
-            else:
-                x_fp8 = x_clamped.to(tl.float8e4nv)
-            x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+            # Convert to fp8 (FNUZ on gfx942, OCP elsewhere) as raw bytes.
+            x_uint8 = _encode_fp8_u8(x_clamped, use_fnuz)
 
             # Store as uint8 (1 byte each)
             tl.store(token_fp8_ptr + offsets, x_uint8, mask=mask)
@@ -329,14 +326,10 @@ class DequantizeAndGatherKCacheKernel(
                     # Load quantized fp8 values (stored as uint8)
                     x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
 
-                    # Bitcast uint8 back to fp8 (FNUZ on gfx942, OCP elsewhere).
-                    if use_fnuz:
-                        x_fp8 = x_uint8.to(tl.float8e4b8, bitcast=True)
-                    else:
-                        x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-
-                    # Convert fp8 to float32 for computation
-                    x_float = x_fp8.to(tl.float32)
+                    # Decode fp8 bytes (FNUZ on gfx942, OCP elsewhere) to f32.
+                    # Triton cannot convert fp8e4nv <-> f32 below SM89, so
+                    # route through the byte-exact decoder in fp8_sm80.
+                    x_float = _decode_fp8_f32(x_uint8, use_fnuz)
 
                     # Load and decode UE8M0 scale
                     # UE8M0: scale = 2^(stored_value - 127)
@@ -496,6 +489,86 @@ class DequantizeAndGatherKCacheKernel(
         )
 
 
+@triton.jit
+def _gather_k_cache_bf16_kernel(
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    k_cache_ptr,
+    seq_lens_ptr,
+    block_table_ptr,
+    offset,
+    gather_lens_ptr,
+    # Constants
+    max_blocks_per_seq: tl.constexpr,
+    cache_block_size: tl.constexpr,  # rows (tokens or states) per block
+    block_stride: tl.constexpr,  # rows between consecutive blocks
+    head_dim: tl.constexpr,  # 512
+):
+    """Gather plain-row bf16 cache rows into the dense prefill workspace."""
+    batch_idx = tl.program_id(0)
+    worker_id = tl.program_id(1)
+    num_workers = tl.num_programs(1)
+
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    if gather_lens_ptr is not None:  # noqa: SIM108
+        gather_len = tl.load(gather_lens_ptr + batch_idx)
+    else:
+        # Gather all rows
+        gather_len = seq_len
+    start_pos = seq_len - gather_len
+
+    cols = tl.arange(0, head_dim)
+    for i in range(worker_id, gather_len, num_workers):
+        pos = start_pos + i
+        block_in_seq = pos // cache_block_size
+        pos_in_block = pos % cache_block_size
+        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+        physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)
+        src_ptr = (
+            k_cache_ptr
+            + physical_block_idx.to(tl.int64) * block_stride
+            + pos_in_block * head_dim
+        )
+        row = tl.load(src_ptr + cols)
+        out_row_ptr = (
+            out_ptr + batch_idx * out_stride0 + (offset + i) * out_stride1
+        )
+        tl.store(out_row_ptr + cols, row)
+
+
+def gather_k_cache_bf16(
+    # [num_reqs, max_num_tokens, head_size]
+    out: torch.Tensor,
+    # [num_blocks, block_size, head_dim] bf16
+    k_cache: torch.Tensor,
+    # [num_reqs]
+    seq_lens: torch.Tensor,
+    # [num_reqs]
+    gather_lens: torch.Tensor | None,
+    # [num_reqs, max_blocks_per_seq]
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> None:
+    num_reqs = seq_lens.shape[0]
+    NUM_WORKERS = 128
+    _gather_k_cache_bf16_kernel[(num_reqs, NUM_WORKERS)](
+        out,
+        out.stride(0),
+        out.stride(1),
+        k_cache,
+        seq_lens,
+        block_table,
+        offset,
+        gather_lens,
+        max_blocks_per_seq=block_table.shape[-1],
+        cache_block_size=block_size,
+        block_stride=k_cache.stride(0),
+        head_dim=k_cache.shape[-1],
+    )
+
+
 def dequantize_and_gather_k_cache(
     # [num_reqs, max_num_tokens, head_size]
     out: torch.Tensor,
@@ -518,7 +591,7 @@ def dequantize_and_gather_k_cache(
     `current_platform.is_fp8_fnuz()` for `swa_k_cache` (C++ encoder
     writes FNUZ on gfx942 and OCP on gfx950).
     """
-    if has_cutedsl():
+    if is_cutedsl_supported():
         # lazily import, otherwise some tests fail due to CUDA driver init failure.
         from vllm.models.deepseek_v4.nvidia.ops.dequant_gather_k_cutedsl import (
             _DEQUANT_GATHER_K_CACHE_CUTEDSL_KERNEL,
@@ -532,6 +605,13 @@ def dequantize_and_gather_k_cache(
             block_table=block_table,
             block_size=block_size,
             offset=offset,
+        )
+        return
+
+    if k_cache.dtype != torch.uint8:
+        # Plain-row cache (bf16 KV): rows are already dense; gather only.
+        gather_k_cache_bf16(
+            out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
         )
         return
 

@@ -14,7 +14,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.import_utils import is_cutedsl_supported
+from vllm.v1.attention.ops.fp8_sm80 import _encode_fp8_u8
 
 # MXFP4: 32 elements per block, packed 2 nibbles per byte, ue8m0 block scale.
 MXFP4_BLOCK_SIZE = 32
@@ -163,9 +164,10 @@ class FusedIndexerQRopeQuantTritonKernel(
         index_q_scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
         index_q_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(index_q_scale)))
 
-        # Store quantized values to index_q_fp8. FNUZ (e4m3fnuz) on gfx942, OCP
+        # Store quantized values to index_q_fp8 as raw bytes: an fp8-typed
+        # pointer/store is rejected by Triton below SM89, and the manual encode
+        # is bit-identical on every arch. FNUZ (e4m3fnuz) on gfx942, OCP
         # (e4m3fn) elsewhere -- matches the K cache.
-        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
         fp8_base_ptr = (
             index_q_fp8_ptr
             + tok_idx * index_q_fp8_stride0
@@ -174,16 +176,16 @@ class FusedIndexerQRopeQuantTritonKernel(
         if INDEX_Q_NOPE_DIM > 0:
             tl.store(
                 fp8_base_ptr + nope_offset,
-                tl.div_rn(x_nope, index_q_scale).to(fp8_dtype),
+                _encode_fp8_u8(tl.div_rn(x_nope, index_q_scale), USE_FNUZ),
             )
         fp8_rot_base = fp8_base_ptr + INDEX_Q_NOPE_DIM
         tl.store(
             fp8_rot_base + half_offset * 2,
-            tl.div_rn(r_even, index_q_scale).to(fp8_dtype),
+            _encode_fp8_u8(tl.div_rn(r_even, index_q_scale), USE_FNUZ),
         )
         tl.store(
             fp8_rot_base + half_offset * 2 + 1,
-            tl.div_rn(r_odd, index_q_scale).to(fp8_dtype),
+            _encode_fp8_u8(tl.div_rn(r_odd, index_q_scale), USE_FNUZ),
         )
 
         # FP8 weight-fold contract:
@@ -297,6 +299,9 @@ class FusedIndexerQRopeQuantTritonKernel(
             index_q_cos_sin_ptr=index_q_cos_sin_cache,
             index_q_cos_sin_stride=index_q_cos_sin_cache.stride(0),
             INDEX_Q_HALF_ROT_DIM=index_q_cos_sin_cache.shape[-1] // 2,
+            # uint8 view: the kernel stores raw encoded fp8 bytes (SM80-safe);
+            # an fp8-typed pointer would make Triton reject it below SM89.
+            index_q_fp8_ptr=index_q_fp8.view(torch.uint8),
             index_q_fp8_stride0=index_q_fp8.stride(0),
             index_q_fp8_stride1=index_q_fp8.stride(1),
             INDEX_Q_HEAD_DIM=index_q.shape[2],
@@ -615,7 +620,7 @@ def fused_indexer_q_rope_quant(
             dtype=torch.uint8,
             device=index_q.device,
         )
-        if has_cutedsl():
+        if is_cutedsl_supported():
             # lazily import, otherwise some tests fail due to CUDA driver init failure.
             from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
                 _INDEXER_Q_MXFP4_KERNEL,
@@ -673,7 +678,7 @@ def fused_indexer_q_rope_quant(
     use_fnuz = fp8_dtype == torch.float8_e4m3fnuz
     fp8_max = 224.0 if use_fnuz else 448.0
     index_q_fp8 = torch.empty_like(index_q, dtype=fp8_dtype)
-    if has_cutedsl():
+    if is_cutedsl_supported():
         # lazily import, otherwise some tests fail due to CUDA driver init failure.
         from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
             _INDEXER_Q_FP8_KERNEL,

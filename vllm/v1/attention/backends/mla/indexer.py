@@ -30,6 +30,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
+    is_deep_gemm_supported,
     native_next_n_supported,
 )
 from vllm.utils.math_utils import round_down
@@ -45,6 +46,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
 from vllm.v1.attention.backends.utils import (
+    PAD_SLOT_ID,
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
@@ -216,6 +218,54 @@ class PrepareUniformDecodeKernel(
             expanded_bt_stride=expanded_block_table.stride(0),
             BLOCK_SIZE=self.BLOCK_SIZE,
         )
+
+
+@triton.jit
+def _expand_varlen_rows_kernel(
+    seq_lens_or_offsets_ptr,
+    decode_lens_ptr,
+    query_start_loc_ptr,
+    output_ptr,
+    token_to_req_ptr,
+    num_decodes,
+    use_offsets: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Expand per-request values to per-token rows (flattened varlen decode).
+
+    One program per request (plus a trailing no-op program so a request that
+    starts exactly at num_decodes can be masked off); walks that request's
+    decode_lens rows with a grid-stride loop. Replaces the
+    repeat_interleave + add + arange chain (three aten dispatches and a D2H
+    sync per step on the SM80 path).
+
+    output[row_start + i] = base + (row_start + i) + 1, i in [0, d):
+    the added index is the GLOBAL flattened-row index, matching the
+    arange_buffer[:actual_expanded] of the old repeat_interleave path
+    (per-request local indices would differ by row_start).
+
+    use_offsets=0: base = seq_lens[b] - decode_lens[b] - qsl[b]
+    use_offsets=1: base = offsets[b] (pre-subtracted the same way)
+
+    token_to_req may be None; when non-null it receives the request id per
+    row. Rows at or beyond the expanded length are zeroed by the caller.
+    """
+    req_id = tl.program_id(0)
+    row_start = tl.load(query_start_loc_ptr + req_id)
+    row_end = tl.load(query_start_loc_ptr + req_id + 1)
+    if req_id == num_decodes:
+        row_end = row_start
+    d = tl.load(decode_lens_ptr + req_id)
+    base = tl.load(seq_lens_or_offsets_ptr + req_id)
+    if not use_offsets:
+        base = base - d - row_start
+    for i in tl.range(0, d, BLOCK_SIZE):
+        off = i + tl.arange(0, BLOCK_SIZE)
+        mask = off < d
+        rows = row_start + off
+        tl.store(output_ptr + rows, base + rows + 1, mask=mask)
+        if token_to_req_ptr is not None:
+            tl.store(token_to_req_ptr + rows, req_id, mask=mask)
 
 
 class DeepseekV32IndexerBackend(AttentionBackend):
@@ -891,6 +941,96 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+def compute_kpool_tail_slot_mapping(
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    num_tokens: int,
+    num_reqs: int,
+    kpool: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Map every token to its request's one circular tail block.
+
+    Writes ``out[:num_tokens]`` in place and returns that view. Tokens at or
+    beyond ``query_start_loc[num_reqs]`` (CUDA graph padding) get
+    ``PAD_SLOT_ID``. No host sync and no fresh allocation, so with a
+    persistent ``out`` the result is valid inside a captured graph.
+    """
+    out = out[:num_tokens]
+    if num_tokens == 0:
+        return out
+    tokens = torch.arange(num_tokens, device=out.device)
+    req = torch.searchsorted(query_start_loc[: num_reqs + 1], tokens, right=True) - 1
+    valid = (req >= 0) & (req < num_reqs)
+    req = req.clamp_(min=0, max=num_reqs - 1)
+    own_block = block_table[:num_reqs, 0].index_select(0, req).to(torch.int64)
+    pos = positions[:num_tokens].to(torch.int64)
+    slots = own_block * kpool + torch.remainder(pos, kpool)
+    slots.masked_fill_(~valid, PAD_SLOT_ID)
+    out.copy_(slots)
+    return out
+
+
+class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
+    """Build only the circular slot mapping needed by the storage-only tail."""
+
+    _cudagraph_support = AttentionCGSupport.ALWAYS
+    supports_update_block_table = False
+    reorder_batch_threshold = None
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Persistent so the tail-write kernel captured in a FULL CUDA graph
+        # keeps reading a live buffer on replay.
+        self.slot_mapping_buffer = torch.full(
+            (vllm_config.scheduler_config.max_num_batched_tokens,),
+            PAD_SLOT_ID,
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(common_attn_metadata)
+        )
+        slot_mapping = common_attn_metadata.slot_mapping
+        positions = common_attn_metadata.positions
+        if positions is not None:
+            # The generic slot-mapping kernel indexes
+            # block_table[req, pos // block_size], but the tail cache has one
+            # block per request, so use block_table[req, 0] * kpool + pos % kpool.
+            slot_mapping = compute_kpool_tail_slot_mapping(
+                common_attn_metadata.block_table_tensor,
+                common_attn_metadata.query_start_loc,
+                positions,
+                common_attn_metadata.num_actual_tokens,
+                common_attn_metadata.num_reqs,
+                self.kv_cache_spec.block_size,
+                out=self.slot_mapping_buffer,
+            )
+        return DeepseekV32IndexerMetadata(
+            seq_lens=common_attn_metadata.seq_lens,
+            max_seq_len=common_attn_metadata.max_seq_len,
+            slot_mapping=slot_mapping,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            num_prefills=num_prefills,
+            num_prefill_tokens=num_prefill_tokens,
+        )
+
+
 def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     max_model_len = vllm_config.model_config.max_model_len
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
@@ -922,7 +1062,7 @@ def _supports_varlen_paged_mqa_logits() -> bool:
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
-        and has_deep_gemm()
+        and is_deep_gemm_supported()
     )
 
 
@@ -930,7 +1070,7 @@ def _supports_flattened_device_query_lens() -> bool:
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(90)
-        and has_deep_gemm()
+        and is_deep_gemm_supported()
     )
 
 
@@ -951,7 +1091,7 @@ def _supports_native_decode(next_n: int) -> bool:
     instead of flattening to one single-token row per query, which re-reads
     the KV tile once per row.
     """
-    if not (current_platform.is_cuda() and has_deep_gemm()):
+    if not (current_platform.is_cuda() and is_deep_gemm_supported()):
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
@@ -1262,7 +1402,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 return seq_lens, block_table, decode_lens, num_decode_tokens, False
-            else:
                 # Variable decode lengths.
                 # Assume 4 requests with seq_lens [10, 7, 12, 0] (the final req is
                 # padding) and decode_lens [3, 1, 4, 0] in the below example comments.
@@ -1272,22 +1411,22 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # 3 + 1 + 4 + 0 = 8
                 actual_expanded = int(decode_lens_cpu.sum().item())
 
-                # Fuse expanded_base and expanded_starts into a single
-                # repeat_interleave:
                 # seq_len_i = (context_start[b] - query_start_loc[b]) + arange[i] + 1
                 # where context_start[b] = seq_lens[b] - decode_lens[b].
                 # Example: offsets = [7-0, 6-3, 8-4, 0-8] = [7, 3, 4, -8]
                 # expanded_offsets  = [7, 7, 7, 3, 4, 4, 4, 4]
                 # result            = [8, 9, 10, 7, 9, 10, 11, 12]
-                expanded_offsets = torch.repeat_interleave(
+                # One fused kernel replaces repeat_interleave + add + arange
+                # (three aten dispatches + a D2H sync per step).
+                _expand_varlen_rows_kernel[(num_decodes + 1,)](
                     seq_lens - decode_lens - query_start_loc,
                     decode_lens,
-                    output_size=actual_expanded,
-                )
-
-                # [8, 9, 10, 7, 9, 10, 11, 12, ...] where ... is unused buffer space
-                self.decode_seq_lens_buffer[:actual_expanded] = (
-                    expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                    query_start_loc,
+                    self.decode_seq_lens_buffer,
+                    None,  # token_to_req
+                    num_decodes,
+                    use_offsets=True,
+                    BLOCK_SIZE=1024,
                 )
                 self.decode_seq_lens_buffer[actual_expanded:] = 0
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
@@ -1354,13 +1493,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
-            expanded_offsets = torch.repeat_interleave(
+            _expand_varlen_rows_kernel[(decode_lens.shape[0] + 1,)](
                 global_seq_lens - decode_lens - query_start_loc,
                 decode_lens,
-                output_size=actual_expanded,
-            )
-            self.global_decode_seq_lens_buffer[:actual_expanded] = (
-                expanded_offsets + self.arange_buffer[:actual_expanded] + 1
+                query_start_loc,
+                self.global_decode_seq_lens_buffer,
+                None,  # token_to_req
+                decode_lens.shape[0],
+                use_offsets=True,
+                BLOCK_SIZE=1024,
             )
         self.global_decode_seq_lens_buffer[actual_expanded:num_decode_tokens] = 0
         return self.global_decode_seq_lens_buffer[:num_decode_tokens]
@@ -1716,6 +1857,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.decode_lens_buffer[:num_decodes]
                 )
             decode_lens = self.decode_lens_buffer[:num_decodes]
+            self.per_req_decode_lens_buffer[:num_decodes].copy_(decode_lens)
             decode_lens_cpu = torch.diff(
                 common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
             )
@@ -1867,7 +2009,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
-            if current_platform.is_cuda() and has_deep_gemm():
+            if current_platform.is_cuda() and is_deep_gemm_supported():
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,

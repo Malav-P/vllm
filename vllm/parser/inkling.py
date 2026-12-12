@@ -396,6 +396,31 @@ class InklingParser(ParserEngine):
                 latest_block = token_id
         return latest_block == text_id
 
+    def _inkling2_is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        """Whether the latest block is a text block of a model message.
+
+        A prompt that ends between messages has not ended reasoning: the
+        model may open a thinking block.
+        """
+        vocab = self.vocab
+        text_id = vocab[CONTENT_TEXT]
+        block_ids = {
+            text_id,
+            vocab[CONTENT_THINKING],
+            vocab[CONTENT_MODEL_END_SAMPLING],
+        }
+        role_ids = {
+            vocab[token]
+            for token in (MESSAGE_MODEL, MESSAGE_USER, MESSAGE_SYSTEM, MESSAGE_TOOL)
+        }
+        latest_block = None
+        for token_id in reversed(input_ids):
+            if token_id in role_ids:
+                return latest_block == text_id and token_id == vocab[MESSAGE_MODEL]
+            if latest_block is None and token_id in block_ids:
+                latest_block = token_id
+        return latest_block == text_id
+
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         vocab = self.vocab
         thinking_id = vocab.get(CONTENT_THINKING)

@@ -348,3 +348,32 @@ def test_salvaged_event_votes_are_one_shot():
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert [e.token_ids for e in lmcache_published(events)] == [[5, 6, 7, 8]]
+def test_aggregate_failed_recving_waits_for_all_workers():
+    """A receive failure on any worker is reported once every worker finishes."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+
+    # Worker 2 fails req1 but worker 1 has not finished receiving it yet.
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(),
+            DummyModelRunnerOutput(finished_recving={"req1"}, failed_recving={"req1"}),
+        ]
+    ).kv_connector_output
+    assert aggregated.finished_recving is None
+    assert not aggregated.failed_recving
+
+    # Worker 1 finishes cleanly; the earlier failure is reported with it.
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(finished_recving={"req1", "req2"}),
+            DummyModelRunnerOutput(finished_recving={"req2"}),
+        ]
+    ).kv_connector_output
+    assert aggregated.finished_recving == {"req1", "req2"}
+    assert aggregated.failed_recving == {"req1"}
+
+    # The failure is reported exactly once.
+    aggregated = aggregator.aggregate(
+        [DummyModelRunnerOutput(), DummyModelRunnerOutput()]
+    ).kv_connector_output
+    assert not aggregated.failed_recving

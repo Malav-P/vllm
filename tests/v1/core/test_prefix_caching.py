@@ -62,6 +62,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     DFlashSlidingWindowManager,
     HiSparseHotManager,
     HiSparseResidentManager,
@@ -6821,3 +6822,60 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
     full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
     manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
     assert manager.estimate_cached_tokens(request) == 3 * block_size
+
+
+def test_estimate_cached_tokens_skips_non_participating_groups():
+    """A group that opts out of prefix caching must not drag the cross-group
+    min() in estimate_cached_tokens to 0.
+
+    The GLM-5.3-Flash kpool tail group is a per-request circular scratch
+    buffer whose blocks are never hashed; counting it zeroed
+    cache_creation_input_tokens on every request even though the attention
+    groups were fully cached.
+    """
+    block_size = 16
+    spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    tail_ring = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=1,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(block_size=block_size, **spec_kwargs),
+            ),
+            new_kv_cache_group(
+                ["sw"],
+                _swa_layer(2 * block_size, block_size=block_size, **spec_kwargs),
+            ),
+            new_kv_cache_group(
+                ["tail"],
+                CircularBufferManager.layer_config(tail_ring),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    # 2 full blocks + a partial tail.
+    req = make_request("0", list(range(40)), block_size, sha256)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
+    assert (
+        manager.allocate_slots(req, 40, num_computed_tokens, computed_blocks)
+        is not None
+    )
+
+    # The attention groups hashed 2 full blocks each; the tail group hashed
+    # nothing. The estimate must come from the participating groups only.
+    assert manager.estimate_cached_tokens(req) == 2 * block_size
+    manager.free(req)

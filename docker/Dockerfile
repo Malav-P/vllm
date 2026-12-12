@@ -1,5 +1,22 @@
 # The vLLM Dockerfile is used to construct vLLM image that can be directly used
 # to run the OpenAI compatible server.
+#
+# glm53flash-a100 build command:
+#   podman build \
+#     -f docker/Dockerfile \
+#     --target vllm-openai \
+#     --build-arg torch_cuda_arch_list='8.0' \
+#     --build-arg max_jobs=20 \
+#     --build-arg nvcc_threads=1 \
+#     --build-arg FLASHINFER_VERSION=0.6.18 \
+#     --build-arg FLASHINFER_RELEASE_TAG=v0.6.18 \
+#     -t vllm-glm53flash:latest \
+#     .
+#
+# Notes:
+#   - torch_cuda_arch_list='8.0' targets A100 only
+#   - ninja parallelism = max_jobs // nvcc_threads (20//1 = 20 jobs)
+#   - FLASHINFER args must match a GitHub release tag
 
 # Please update any changes made here to
 # docs/contributing/dockerfile/dockerfile.md and
@@ -942,12 +959,17 @@ ENV VLLM_CUDA_COMPATIBILITY_PATH=/usr/local/cuda/compat
 ARG PYTORCH_CUDA_INDEX_BASE_URL
 COPY requirements/common.txt /tmp/common.txt
 COPY requirements/cuda.txt /tmp/requirements-cuda.txt
+# FlashInfer is installed separately from release assets below for regular
+# CUDA images. Rubin prerelease images retain their pinned requirements.
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ] && \
         [ ! -f /tmp/vllm-requirements/rubin-prerelease.txt ]; then \
         echo "INSTALL_RUBIN_PRERELEASE=true requires requirements/rubin-prerelease.txt" >&2; \
         exit 1; \
+    fi && \
+    if [ "${INSTALL_RUBIN_PRERELEASE}" != "true" ]; then \
+        sed -i '/^flashinfer-\(python\|cubin\)==/d' /tmp/requirements-cuda.txt; \
     fi && \
     if [ "$(echo $CUDA_VERSION | cut -d. -f1)" = "12" ]; then \
         sed -i 's/^nvidia-cutlass-dsl\[cu13\]/nvidia-cutlass-dsl/' /tmp/requirements-cuda.txt; \
@@ -1020,6 +1042,9 @@ ARG PIP_INDEX_URL UV_INDEX_URL
 ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
 ARG PYTORCH_CUDA_INDEX_BASE_URL
 ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
+ARG FLASHINFER_VERSION=0.6.18
+ARG FLASHINFER_RELEASE_TAG=v0.6.18
+ARG INSTALL_RUBIN_PRERELEASE
 
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
@@ -1223,6 +1248,13 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist
         --index-strategy unsafe-first-match; \
     fi
 
+# Keep FlashInfer Python aligned with the release-candidate runtime packages.
+RUN --mount=type=cache,target=/opt/uv/cache \
+    if [ "${INSTALL_RUBIN_PRERELEASE}" != "true" ]; then \
+        uv pip install --system --no-deps --reinstall \
+            "https://github.com/flashinfer-ai/flashinfer/releases/download/${FLASHINFER_RELEASE_TAG}/flashinfer_python-${FLASHINFER_VERSION}-py3-none-any.whl"; \
+    fi
+
 # Pytorch now installs NVSHMEM, setting LD_LIBRARY_PATH
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 
@@ -1281,6 +1313,13 @@ ARG CUDA_VERSION
 ARG VLLM_BUILD_COMMIT
 ARG VLLM_BUILD_PIPELINE
 ARG VLLM_BUILD_URL
+# Kronos release-train identity (docs: compute tree, docs/internal/
+# vllm-releases.md). Set at build time:
+#   docker build --build-arg KRONOS_RELEASE=allmodels-<date> ...
+# Consumed by compute/tools/vllm_release.sh (config digest -> registry
+# config Env -> KRONOS_RELEASE) and by `singularity exec $SIF
+# env` for on-host SIF checks.
+ARG KRONOS_RELEASE=
 ARG VLLM_IMAGE_TAG
 
 ARG PIP_INDEX_URL UV_INDEX_URL
@@ -1416,6 +1455,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         /tmp/triton-source-wheel.sha256
 
 ENV VLLM_USAGE_SOURCE production-docker-image
+ENV KRONOS_RELEASE=${KRONOS_RELEASE:-unreleased}
 ENV VLLM_BUILD_COMMIT=${VLLM_BUILD_COMMIT:-unknown} \
     VLLM_BUILD_PIPELINE=${VLLM_BUILD_PIPELINE:-local} \
     VLLM_BUILD_URL=${VLLM_BUILD_URL:-} \
@@ -1428,6 +1468,9 @@ LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
       ai.vllm.build.pipeline="${VLLM_BUILD_PIPELINE}" \
       ai.vllm.build.url="${VLLM_BUILD_URL}" \
       ai.vllm.image.tag="${VLLM_IMAGE_TAG}"
+# Kronos release identity, same value as ENV KRONOS_RELEASE above
+# (vllm_release.sh reads the ENV; LABEL is for docker/singularity inspect).
+LABEL io.kronos.release="${KRONOS_RELEASE}"
 
 # define sagemaker first, so it is not default from `docker build`
 FROM vllm-openai-base AS vllm-sagemaker
