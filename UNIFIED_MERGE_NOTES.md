@@ -324,3 +324,45 @@ upstreamed into vLLM proper and is present at ab18334a4f in evolved form:
 - Throwaway A/B worktree at /tmp/head-check (detached at ab18334a4f).
 - k6-li2: arm login node available for Stage 2 aarch64-side checks (user
   provided 2026-12-12).
+
+## Final A/B gate (2026-12-12) — PASSED
+
+Full `tests/v1/core/` + `tests/v1/kv_connector/unit/` on the login node venv
+(inkling2-small/.venv), unified tree vs pristine ab18334a4f at /tmp/head-check:
+
+- Unified: 1073 failed / 3986 passed / 409 skipped / 185 errors (1:04:14)
+- HEAD:    1052 failed / 3987 passed / 409 skipped / 185 errors (1:09:47)
+
+The 21 unified-only failures were all "lookahead" tests, root-caused to a
+**union-duplicated `num_prefill_lookahead_tokens` property in
+vllm/config/vllm.py**: trunk's version (calling the deleted
+`SpeculativeConfig.use_eagle()`) shadowed upstream's correct
+speculator-config-delegating one at line 723 because Python takes the last
+definition. Deleted the stale copy; region now byte-identical to HEAD. All 21
+then passed; every remaining failure (test_scheduler 302, nixl_desc_geometry,
+mooncake/nixl region registration, hisparse prefix caching) fails identically
+on pristine HEAD — shared no-GPU environmental set. `comm -13` of the sorted
+FAILED lists is empty.
+
+## Stage 0 commits
+
+- `659397dcb8` — merge of df5b2fee84 (trunk) into all-models-unified,
+  130 files, +25155/−369.
+- `43bb9e945c` — static-PP re-port (trunk 5282e7c890) onto the v2-only
+  worker structure. parallel_state static irecv/isend pair unchanged;
+  gpu_worker recv branch sits ahead of the PPTransport fork (static is
+  NCCL-only — raises if copy-engine transport configured; TP=1 required;
+  use_v2_model_runner guard dropped as moot); first send stays on the
+  handshake path so the downstream first receive gets its metadata, later
+  sends static with all handles waited next step; model_runner static block
+  before the persistent intermediate-tensor copy, with
+  check_intermediate_tensors validation of the cached metadata (upgrade vs
+  the trunk original) and 1-D-shape rejection.
+  test_gpu_worker mock Worker gained the new attrs. tests/v1/worker A/B vs
+  HEAD: no new failures.
+
+dots3_note: 15 files present in the committed tree. Full py_compile sweep
+over vllm/ + tests/: 0 failures.
+
+Stage 1 next: x86 GPU validation via PYTHONPATH-override A/B, glm53flash
+first.
