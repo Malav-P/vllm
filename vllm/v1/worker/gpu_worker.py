@@ -146,6 +146,8 @@ from .utils import request_memory
 
 logger = init_logger(__name__)
 
+_VLLM_STATIC_PP = os.environ.get("VLLM_STATIC_PP", "0") == "1"
+
 
 def _min_across_ranks(value: int) -> int:
     """Minimum of value over the world group: every rank of this engine and of
@@ -281,6 +283,11 @@ class Worker(WorkerBase):
 
         # Device handles of the previous step's PP intermediate-tensor send.
         self._pp_send_work: list[Handle] = []
+        # Static PP handoff (VLLM_STATIC_PP=1): count of handshake-path
+        # sends (the first send must carry the metadata the downstream
+        # rank's first receive consumes) and the static sends' keep-alive.
+        self._static_pp_handshake_sends = 0
+        self._static_pp_keep: list[torch.Tensor] = []
         # Chosen by VLLM_PP_TRANSPORT in load_model; None sends over NCCL.
         self._pp_transport: PPTransport | None = None
         # What a non-first PP rank receives into; checked on the NCCL path.
@@ -1522,7 +1529,22 @@ class Worker(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
+        if _VLLM_STATIC_PP and forward_pass and not get_pp_group().is_first_rank:
+            if self._pp_transport is not None:
+                raise RuntimeError(
+                    "VLLM_STATIC_PP is only implemented for the NCCL PP "
+                    "transport; unset it or set VLLM_PP_TRANSPORT=nccl."
+                )
+            if get_tp_group().world_size > 1:
+                raise RuntimeError(
+                    "VLLM_STATIC_PP requires TP=1 (no all-gather path in "
+                    "the static receive); unset the env var."
+                )
+            # Skip the worker-level receive entirely: the model runner
+            # posts the static irecvs inside execute_model, where the padded
+            # token count (which the sender's rows equal, by symmetric
+            # dispatch) is known. intermediate_tensors stays None.
+        elif forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
@@ -1561,6 +1583,18 @@ class Worker(WorkerBase):
 
         if self._pp_transport is not None:
             self._pp_transport.send(output.tensors, get_pp_group())
+        elif _VLLM_STATIC_PP and self._static_pp_handshake_sends >= 1:
+            # Static from the second send on: the downstream rank consumes
+            # a handshake receive (metadata) on its first step, so the first
+            # send must carry it. Rows are whatever the model produced; the
+            # receiver sizes its irecvs from its own identical dispatch.
+            handles, self._static_pp_keep = (
+                get_pp_group()._static_isend_tensor_dict(output.tensors)
+            )
+            # All handles are device isends that must be waited at the top
+            # of the next step; unlike the handshake path there is no
+            # leading metadata handle to drop.
+            self._pp_send_work = handles
         else:
             # Non-blocking send of the intermediate tensors. The metadata handle
             # is reaped lazily by the GroupCoordinator; the device handles are
@@ -1569,6 +1603,7 @@ class Worker(WorkerBase):
                 output.tensors,
                 all_gather_group=get_tp_group(),
             )
+            self._static_pp_handshake_sends += 1
             self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:

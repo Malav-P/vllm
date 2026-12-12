@@ -612,6 +612,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         annotate_profile=lambda scheduler_output: nullcontext(),
         iteration_timer=None,
         _pp_send_work=[previous_tensor_send],
+        _static_pp_handshake_sends=0,
+        _static_pp_keep=[],
         _pp_transport=None,
     )
     scheduler_output = SimpleNamespace(

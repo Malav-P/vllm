@@ -940,6 +940,63 @@ class GroupCoordinator:
 
         return None
 
+    def _static_irecv_tensor_dict(
+        self,
+        num_rows: int,
+        static_metadata: list[tuple[str, Any]],
+    ) -> tuple[dict[str, Any], list[Handle]]:
+        """irecv the upstream stage's tensor dict with no CPU metadata
+        handshake: key order/dtypes/per-row shapes from the cached
+        first-step metadata, row-0 dim = num_rows (the receiver's padded
+        token count, equal to the sender's row count by symmetric
+        dispatch). No all-gather branch (TP=1 only)."""
+        src = (self.rank_in_group - 1) % self.world_size
+        tensor_dict: dict[str, Any] = {}
+        handles: list[Handle] = []
+        for key, value in static_metadata:
+            if isinstance(value, TensorMetadata):
+                size = list(value.size)
+                size[0] = num_rows
+                full_tensor = torch.empty(
+                    size, dtype=value.dtype, device=value.device
+                )
+                if full_tensor.numel() == 0:
+                    tensor_dict[key] = full_tensor
+                    continue
+                handle = torch.distributed.irecv(
+                    full_tensor, src=self.ranks[src], group=self.device_group
+                )
+                handles.append(handle)
+                tensor_dict[key] = full_tensor
+            else:
+                tensor_dict[key] = value
+        return tensor_dict, handles
+
+    def _static_isend_tensor_dict(
+        self,
+        tensor_dict: dict[str, torch.Tensor | Any],
+    ) -> tuple[list[Handle], list[torch.Tensor]]:
+        """isend matching `_static_irecv_tensor_dict`: cached key order,
+        no isend_object. Rows are whatever the model produced (the padded
+        bucket count at serving); the receiver sizes its irecvs from its
+        own identical dispatch. Returns (handles, keep-alive tensors)."""
+        dst = (self.rank_in_group + 1) % self.world_size
+        handles: list[Handle] = []
+        keep: list[torch.Tensor] = []
+        for key, value in tensor_dict.items():
+            if not isinstance(value, torch.Tensor):
+                continue
+            if value.numel() == 0:
+                continue
+            t = value.contiguous()
+            handle = torch.distributed.isend(
+                t, dst=self.ranks[dst], group=self.device_group
+            )
+            t.record_stream(torch.cuda.current_stream(t.device))
+            handles.append(handle)
+            keep.append(t)
+        return handles, keep
+
     def recv_object(self, src: int) -> Any:
         """Receive the input object list from the source rank."""
         """NOTE: `src` is the local rank of the source rank."""

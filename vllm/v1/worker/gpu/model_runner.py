@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -204,6 +205,8 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+_VLLM_STATIC_PP = os.environ.get("VLLM_STATIC_PP", "0") == "1"
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -2137,6 +2140,74 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if not requires_raw_input_tokens(self.model):
                 model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = None
+
+            if _VLLM_STATIC_PP and not dummy_run and intermediate_tensors is None:
+                # Static PP handoff: the worker skipped the metadata-handshake
+                # receive; post NCCL irecvs here, sized by this rank's padded
+                # token count. The sender's row count equals it by symmetric
+                # dispatch (same scheduler output, same request states, same
+                # captured graph buckets on every rank — the property the
+                # [:num_tokens] copy below already relies on). First step:
+                # run the full handshake once and cache the metadata.
+                from vllm.distributed.parallel_state import (
+                    _split_tensor_dict,
+                    get_tp_group,
+                )
+                from vllm.distributed.pp_transport import (
+                    check_intermediate_tensors,
+                    row_specs,
+                )
+                from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+
+                pp_group = get_pp_group()
+                n = input_batch.num_tokens_after_padding
+                md = getattr(self, "_static_pp_metadata", None)
+                if md is None:
+                    tensor_dict, comm_handles, comm_postprocess = (
+                        pp_group.irecv_tensor_dict(
+                            all_gather_group=get_tp_group(),
+                        )
+                    )
+                    intermediate_tensors = AsyncIntermediateTensors(
+                        tensor_dict,
+                        comm_handles=comm_handles,
+                        comm_postprocess=comm_postprocess,
+                    )
+                    # Force the lazy wait+postprocess BEFORE caching: at TP=1
+                    # the handshake receive routes through the all-gather
+                    # branch, whose raw dict values are 1-D flattened slices;
+                    # postprocess restores the logical (rows, width) shapes
+                    # the static path must cache.
+                    _ = intermediate_tensors.tensors
+                    check_intermediate_tensors(
+                        intermediate_tensors.tensors,
+                        row_specs(self.intermediate_tensors.tensors),
+                    )
+                    md_list, _ = _split_tensor_dict(intermediate_tensors.tensors)
+                    if any(
+                        len(v.size) < 2
+                        for _, v in md_list
+                        if hasattr(v, "size") and hasattr(v, "dtype")
+                    ):
+                        raise RuntimeError(
+                            "VLLM_STATIC_PP: cached a 1-D intermediate shape; "
+                            "the static path assumes (tokens, ...) layout."
+                        )
+                    self._static_pp_metadata = md_list
+                    logger.info(
+                        "STATIC PP recv ACTIVE on pp rank %d (metadata "
+                        "cached, %d entries)",
+                        pp_group.rank_in_group,
+                        len(md_list),
+                    )
+                else:
+                    tensor_dict, comm_handles = (
+                        pp_group._static_irecv_tensor_dict(n, md)
+                    )
+                    intermediate_tensors = AsyncIntermediateTensors(
+                        tensor_dict,
+                        comm_handles=comm_handles,
+                    )
 
             # Prepare the intermediate tensors. CUDA graph padding can differ
             # between pipeline stages, so copy only the unpadded tokens.
