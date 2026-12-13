@@ -472,3 +472,55 @@ Wave 2 (jobs 5702228/5702229, after the mtp_validation restore):
 Live after wave 3 cycle: 5702236 glm53 80g + 5702232 inkling 80g +
 5702207 ernie 80g queued; 5702237 glm53 40g + 5702238 ernie 40g fresh
 paired reruns. 5702233/5702235 leg C baselines ran with fixed clients.
+
+### Stage 1 incident log, cont. (12-13, wave 4-5)
+
+Wave 4 (glm53 40g 5702237 / ernie 40g 5702238; both leg U failed, both jobs
+read tree live so no cycling — resubmitted as 5702299/5702298 after wave 5):
+- **glm53 leg U**: `ImportError: cannot import name 'is_quantized_kv_cache'`
+  from vllm.utils.torch_utils — upstream moved it to kv_cache_interface.py;
+  the union-merged triton_mla_sparse.py still imported the old home.
+  Fixed in 4e8520040d (repoint to kv_cache_interface, matches
+  flashmla_sparse.py).
+- **ernie leg U**: STILL `AttributeError: 'Ernie5_5Config' object has no
+  attribute 'layer_types'` despite starting after the cc04cd3064 bridge.
+  Root cause: trunk duplicated Ernie5_5Config in TWO files
+  (transformers_utils/configs/ernie5_5.py AND
+  model_executor/models/ernie5_5/config.py, both from trunk f8ee57be7d).
+  Serving resolves configs via _CONFIG_REGISTRY -> the
+  transformers_utils copy, which never got the bridge. Fixed in
+  a16895d658: registry file is now a re-export of the canonical model
+  package class (verified against the real Flash-Preview checkpoint:
+  layer_types/compress_rates bridge correct, compress_ratios len 43).
+  Scanned all 62 registry config modules for the same diverged-duplicate
+  pattern — ernie5_5 was the only one.
+
+Wave 5 (tree-wide import-name sweep, proactive — one pass instead of one
+job cycle per seam):
+- name_sweep3.py: static AST scan of tracked files (205 candidates, skip
+  __getattr__ targets) + dynamic verification with forced sys.path (the
+  inkling2-small venv .pth-redirects `import vllm` to
+  worktrees/inkling2small even under -I — MUST assert vllm.__file__) and
+  real submodule-import fallback for `from pkg import sub` names.
+- 29 confirmed missing; x86-relevant subset was exactly two inkling2
+  seams, fixed in 2392661980:
+  (a) attention.py imported trunk's deleted FullAttentionSpec /
+      SlidingWindowSpec — any inkling2 import (incl. queued 5702232)
+      would ImportError before model load. Migrated to upstream v2:
+      get_kv_cache_config builds generic AttentionSpec + wraps via
+      SlidingWindowManager/FullAttentionManager.layer_config
+      (nvidia sibling idiom).
+  (b) model.py imported _pad_cumulative_seqlens_buffer from qwen2_5_vl
+      (upstream deleted it) — inlined into model.py.
+- Remainder of the 29: AMD/ROCm-only modules (vllm.models.*.amd.*,
+  flydsl, rocm_aiter) — irrelevant for x86 validation; flashinfer /
+  flash_attn kernels — host-missing-dep false positives (kernels absent
+  on the GPU-less login node; `vllm._C` likewise).
+- TritonLanguagePlaceholder trap (NOT a bug): on the login node
+  HAS_TRITON=False so vllm.triton_utils.gl is a fake module without
+  .nvidia — `gl.nvidia.blackwell` (ops/attention.py:722, identical on
+  trunk) fails on the login node in ANY venv but works on GPU nodes.
+- Queued 80g legs (5702207 ernie / 5702232 inkling / 5702236 glm53)
+  read the tree live — all three now clear the import/config stage
+  without resubmission. Verify leg U gets past model load when they
+  start.
