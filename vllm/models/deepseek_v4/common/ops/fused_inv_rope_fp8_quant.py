@@ -280,6 +280,15 @@ class FusedInvRopeFP8QuantKernel(
         if capability is None:
             return []
 
+        # The quantize=True warmup keys store fp8e4nv, which Triton cannot
+        # even compile below sm89. SM80 never runs that path at runtime
+        # either (fp8 wo_a weights with fp8_einsum are SM90+; the A100
+        # serving path keeps wo_a in bf16), so skip the keys entirely.
+        if capability.major < 9 and not (
+            capability.major == 8 and capability.minor >= 9
+        ):
+            return []
+
         head_dim = int(getattr(hf_config, "head_dim", 512) or 512)
         rope_dim = int(getattr(hf_config, "qk_rope_head_dim", 64) or 64)
         return self._trace_dispatch(self.dispatch)(
