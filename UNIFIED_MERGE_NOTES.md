@@ -743,3 +743,29 @@ wiring level:
   FlashMLA — deleting it would make Ampere plan FlashMLA metadata on
   SM80 where flashmla isn't available). dsv41 audited: no override,
   no latent bug.
+
+## Stage 1 incident log, cont. (12-13, wave 15)
+
+- **ernie 40g 5702567 leg U**: wave-14 confirmed good (all five
+  tile_sched keys resolve) but boot died one phase later, first real
+  ragged decode step: `TypeError: dynamic_func() missing 10 required
+  positional arguments: 'pm_stride_s', 'pa_stride0', 'pa_stride_s',
+  'pa_stride_h', 'cs_stride', 'num_heads', 'FUSE_INV_ROPE', 'NOPE',
+  'HALF', 'QUANT_OUT'` at rocm_aiter_mla_sparse.py — the
+  `_sparse_attn_decode_reduce_kernel` call inside
+  `_rocm_sparse_attn_decode_ragged_triton`. Root cause: the merge kept
+  upstream's extended kernel signature (pos/cos_sin/out_scale pointers
+  + os/cs strides + FUSE_INV_ROPE/NOPE/HALF/QUANT_OUT constexprs for
+  the fused inverse-RoPE + MXFP8-out reduce) but left that ONE call
+  site at trunk's 13-positional shape — it sits in the
+  non-GFX942 split-K fallback branch that only Ampere executes, so
+  trunk never exercised it against the new signature. The other two
+  call sites (single-pass path in the same function, and
+  _rocm_sparse_attn_decode_triton) were already upstream-correct.
+  Fixed in 5d1435d4cf: port upstream's call verbatim — fuse_inv_rope
+  pre-checks, out_scale from out_mxfp8, 0 strides for optional
+  tensors, ADAPTIVE_SPLITS forwarded from the function parameter.
+  On Ampere (inv_rope_positions=None, out_mxfp8=None,
+  adaptive_splits=False) the semantics are identical to trunk's
+  pre-merge call. Ernie 40g needs one more resubmit; 5702567 leg C
+  stable.
