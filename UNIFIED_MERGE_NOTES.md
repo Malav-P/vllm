@@ -366,3 +366,81 @@ over vllm/ + tests/: 0 failures.
 
 Stage 1 next: x86 GPU validation via PYTHONPATH-override A/B, glm53flash
 first.
+
+## Stage 1 (x86 / SM80 GPU validation) — submitted 2026-12-12
+
+Three PYTHONPATH-override A/B jobs on K5-A100-80, candidate leg = this tree
+served raw by compute/inkling2-mini/.venv (exact ab18334a4f nightly dep set;
+the wheel's .so artifacts are in-tree, gitignored). Launcher:
+glm53-flash/pbs/unified-serve-launch.py (toml → byte-parity argv; note the
+venv python was repaired 12-12: symlink + pyvenv.cfg home →
+/u/halo/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu).
+
+- glm53flash combo4k TP8 (job 5702066, glm53-flash/pbs/unified-ab.pbs):
+  opt_bench chat/rag/long-in + greedy + coherence2 + spec-decode metrics vs
+  the production SIF leg. Covers the union-merged triton_mla_sparse_kernel
+  and MTP3 under the new speculator config.
+- ernie55-flash TP4 (5702100, ernie55-flash/pbs/unified-ab.pbs): ernie_bench
+  + decay + needle vs the ernie55 source slot. Covers the ernie5_5 in-tree
+  plugin path (registry/parsers/renderer via ernie5_5.register()).
+- inkling2-small TP8 (5702101, inkling2-small/pbs/unified-ab.pbs):
+  bench_stream_decode + @32 vs the inkling2small source slot. Covers the
+  SWA/conv hybrid model code and the SM80 rel-attention / long-ctx kernels.
+  (Inkling-2-Mini is the GH200 model; its leg is stage 3.)
+
+Verdict tool: glm53-flash/bench/unified_ab_report.py <results-dir> — parses
+all three jobs' artifacts, prints u-vs-c delta tables, red-flags
+throughput < −8%, TTFT p50 > +25%, decode falloff >2x past 16k ctx, needle
+gate, divergent greedy seqs, unhealthy legs. Smoked against the 20261130-opt
+artifacts (nulls in all-error cells handled).
+
+## Stage 2 (multi-arch release image) — plan
+
+Builds happen off-cluster on the podman build machine (RUNBOOK "Build a
+release image"); arm64 must be built natively — k6-li2 is the candidate arm
+host. Prerequisites:
+1. Tag the unified branch allmodels-<date> and push to the fork remote of
+   vendor/vllm/repo.git (allmodels-2026.12.11 push was still pending as of
+   12-12; needed because build hosts clone release tags from the fork).
+2. k6-li2 needs: podman, docker.io egress, and SSH auth for this session
+   (publickey/gssapi both rejected 12-12 — halo's id_rsa is not authorized
+   and there is no kerberos ticket; the user must add the key or run the
+   build themselves).
+3. Arm build = the RUNBOOK proven template on k6-li2 with
+   torch_cuda_arch_list='9.0 10.0' (GH200) — do NOT emulate arm64.
+4. After both arch tags are pushed: resolve digests on the cluster
+   (compute/tools/resolve_image_digest.sh), pin in backend tomls.
+
+### Stage 1 incident log (12-12)
+
+- **Wheel-vendored python packages missing** (both 40g leg-U boots, glm +
+  ernie): `ModuleNotFoundError: vllm.third_party.flashmla.flash_mla_interface`
+  — stage-0 prep copied only the wheel's `.so`s; the nightly wheel ships whole
+  python packages the git tree lacks (third_party/{flashmla,deep_gemm,
+  fmha_sm100,tml_fa4,triton_kernels}, vllm_flash_attn/cute, _version.py — all
+  upstream-.gitignored). Fixed by rsync from worktrees/inkling2mini (~2154
+  files); tree stays clean.
+- **PYTHONPATH leak into leg C** (ernie job 5702184): the job script's
+  `export PYTHONPATH=$UNIFIED_WT` leaked into `kronos serve`, whose source
+  slots resolved the unified tree with the slot venv → `orjson`
+  ModuleNotFoundError. All five job scripts now `unset PYTHONPATH
+  TRITON_CACHE_DIR` before leg C; jobs cycled 5702066/5702100/5702180 →
+  5702206/5702207/5702208.
+- **mtp_validation.py merge drop** (ernie 5702209 leg U): upstream a34565bc77
+  deleted the file; the merge applied the deletion although trunk's
+  ernie5_5/nvidia/mtp.py:21 imports it. Restored verbatim from trunk
+  df5b2fee84 in ca111fa6bc. Sweep of trunk-added-since-merge-base files
+  missing from HEAD found only glm5next/nvidia/{attention,kda,model,mtp,
+  multimodal}.py — trunk's own restructure, fully absorbed by upstream's
+  common/ + specialized_decode/ layout (Glm5NextForConditionalGeneration
+  resolves via glm5next/__init__.py; kpool_compress in nvidia/ops/). No
+  other drops.
+- Queued jobs read the worktree live at runtime (PYTHONPATH override), so
+  5702206/5702207/5702208 need no resubmission post-fix. Fresh paired reruns
+  on the 40g queue: 5702228 (ernie TP8/65536) and 5702229 (glm53 combo4k
+  40g variant) — queue was empty, both started instantly on k5r1n1/k5r1n2.
+- 40g feasibility: glm53 NVFP4 = 191 GB/TP8 = 24 GB/GPU (fits; max_model_len
+  65536); ernie 166 GB/TP4 = 41.5 GB/GPU does NOT fit → TP8 variant
+  (ernie55-flash-40g.toml; perf NOT comparable to TP4 production numbers —
+  validation gate only); inkling2-small 367 GB/TP8 = 46 GB/GPU impossible on
+  40 GB. Both 40g legs run the SAME variant toml for internal fairness.
