@@ -36,6 +36,58 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 logger = init_logger(__name__)
 
 
+def _warm_pp_post_update(model_runner: GPUModelRunner) -> None:
+    """Warm the PP postprocess-of-sampled-tokens kernel on non-last ranks.
+
+    A non-last PP rank first runs ``post_update()`` when it consumes a
+    received sampled-token slot, pp_size steps after the request was
+    scheduled — no warmup step reaches that point, so the kernel's first
+    compile+module load lands on the first real request. On GH200 PP=6
+    (2026-12-13, glm53 leg-U A/B) that first launch blocked inside the
+    CUDA driver module load for 300+ s on every non-last rank while the
+    last rank — which fires this kernel during warmup via its own sampling
+    path — proceeded normally; the stalled ranks never posted their
+    receives and the engine died at the sampler RPC timeout. Warm the
+    exact serving specialization here so the first real launch is an
+    in-process cache hit. (The same kernel loads in ~4 s standalone, so
+    the block is specific to loading during the first inference step.)
+
+    All-(-1) ``idx_mapping`` keeps the launch side-effect-free: the kernel
+    filters rows with negative state indices before any store.
+    """
+    if model_runner.pp_handler is None or model_runner.is_last_pp_rank:
+        return
+    from vllm.v1.worker.gpu.input_batch import post_update
+
+    req_states = model_runner.req_states
+    device = model_runner.device
+    n = 1
+    # Mirror the PP receive's tensor specs (pp_utils.PPHandler.receive):
+    # sampled int64 [num_reqs, 1], num_sampled/num_rejected int32, and the
+    # input batch's int64 idx_mapping. The req_states tensors are passed
+    # directly so their dtypes/strides (incl. the UVA all_token_ids) match
+    # serving exactly.
+    idx_mapping = torch.full((n,), -1, dtype=torch.int64, device=device)
+    sampled_tokens = torch.zeros(n, 1, dtype=torch.int64, device=device)
+    num_sampled = torch.zeros(n, dtype=torch.int32, device=device)
+    num_rejected = torch.zeros(n, dtype=torch.int32, device=device)
+    post_update(
+        idx_mapping,
+        req_states.num_computed_tokens.gpu,
+        req_states.last_sampled_tokens,
+        None,  # output_bin_counts: non-last-rank serving value
+        sampled_tokens,
+        num_sampled,
+        num_rejected,
+        None,  # query_start_loc: postprocess_sampled default on this path
+        req_states.all_token_ids.gpu,
+        req_states.total_len.gpu,
+        None,  # draft_tokens
+        None,  # draft_tokens_out
+    )
+    torch.accelerator.synchronize()
+
+
 def _reserved_block_count(
     num_tokens: int,
     group: KVCacheGroup,
@@ -560,6 +612,8 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+    # Local (non-collective) kernel warm; safe for PP ranks to diverge here.
+    _warm_pp_post_update(model_runner)
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
