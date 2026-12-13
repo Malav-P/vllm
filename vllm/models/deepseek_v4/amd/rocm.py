@@ -54,6 +54,8 @@ from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     DeepseekV4RocmMxfp4IndexerBackend,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import (
+    _LAYER_TYPE_C1A,
+    _LAYER_TYPE_C2A,
     _LAYER_TYPE_C4A,
     _LAYER_TYPE_C128A,
     _LAYER_TYPE_SWAONLY,
@@ -824,8 +826,18 @@ class DeepseekV4ROCMAiterSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuild
         self, num_decode_tokens: int
     ) -> dict[str, FlashMLASchedMeta | None]:
         # The ragged Triton decode never calls FlashMLA, so skip planning
-        # its scheduler metadata entirely.
-        return dict.fromkeys((_LAYER_TYPE_SWAONLY, _LAYER_TYPE_C4A, _LAYER_TYPE_C128A))
+        # its scheduler metadata entirely. Must mirror every layer-type key
+        # the base build() reads (upstream added c1a/c2a); a missing key
+        # KeyErrors on models without that layer type (ernie: no c1a).
+        return dict.fromkeys(
+            (
+                _LAYER_TYPE_SWAONLY,
+                _LAYER_TYPE_C4A,
+                _LAYER_TYPE_C128A,
+                _LAYER_TYPE_C1A,
+                _LAYER_TYPE_C2A,
+            )
+        )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
