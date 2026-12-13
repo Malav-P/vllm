@@ -2143,12 +2143,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             if _VLLM_STATIC_PP and not dummy_run and intermediate_tensors is None:
                 # Static PP handoff: the worker skipped the metadata-handshake
-                # receive; post NCCL irecvs here, sized by this rank's padded
-                # token count. The sender's row count equals it by symmetric
-                # dispatch (same scheduler output, same request states, same
-                # captured graph buckets on every rank — the property the
-                # [:num_tokens] copy below already relies on). First step:
-                # run the full handshake once and cache the metadata.
+                # receive; post NCCL irecvs here. Upstream #66465 slices the
+                # send to the UNPADDED token count (each stage pads for its
+                # own CUDA graphs), so the irecvs must match that row count,
+                # not this rank's padded count: num_tokens is identical on
+                # every rank (same scheduler output), which is also the
+                # property the [:num_tokens] copy below relies on. First
+                # step: run the full handshake once and cache the metadata.
                 from vllm.distributed.parallel_state import (
                     _split_tensor_dict,
                     get_tp_group,
@@ -2160,7 +2161,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
                 pp_group = get_pp_group()
-                n = input_batch.num_tokens_after_padding
+                # The sender's actual row count (see the non-last-rank return:
+                # ...[: input_batch.num_tokens]). Sizing by the padded count
+                # deadlocks NCCL whenever this rank's graph bucket pads.
+                n = input_batch.num_tokens
                 md = getattr(self, "_static_pp_metadata", None)
                 if md is None:
                     tensor_dict, comm_handles, comm_postprocess = (
