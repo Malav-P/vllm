@@ -621,3 +621,31 @@ wiring level:
   (customize_spec override). Both 40g jobs cycled: 5702316 glm53,
   5702317 ernie (ernie also picks up wave-7's _prepare_and_attn_fn
   wiring, untested on GPU yet).
+
+### Stage 1 incident log, cont. (12-13, waves 9-10)
+
+- **glm53 40g 5702316 leg U**: profile_run + KDA now pass; next failure
+  in the kernel-warmup decode step — indexer.py:1962 build() unpacks
+  None from _prepare_decode_tensors. Root cause: upstream keeps the
+  variable-decode-lengths expansion under an explicit `else` of the
+  uniform-decode `if`; trunk's copy had the varlen section as dead code
+  *after* the uniform branch's return (latent trunk bug, never reached),
+  and the union-merge kept trunk's shape. The unified tree hit the
+  varlen case during the MTP warmup decode step (non-uniform decode
+  lens, use_native False) and fell off the end of the function.
+  Fixed in dac500cf90 (restore the `else`; keep trunk's fused
+  _expand_varlen_rows_kernel body). AST dead-code scan of the file
+  found no other unreachable blocks. Leg C full battery COHERENT.
+- **ernie 40g 5702317 leg U**: wave-7 _prepare_and_attn_fn fix confirmed
+  (model load done); next failure in generic JIT kernel warmup —
+  ValueError "type fp8e4nv not supported in this architecture" from
+  Triton make_ir. Upstream's VllmTritonJitKernel rewrite of
+  fused_inv_rope_fp8_quant registers quantize=True warmup keys
+  unconditionally on CUDA; fp8e4nv stores can't compile below sm89.
+  Runtime is safe (wo_a fp8 + fp8_einsum are SM90+; A100 path keeps
+  wo_a bf16), so fixed in 7b4f9b9ffb by gating get_warmup_keys on
+  sm89+. Audited the other warmup-registered Triton kernels for fp8
+  pointers / tl.float8e4nv: dequant-gather, compress-quant and
+  indexer-q kernels all decode fp8 from uint8/bf16 (SM80-safe); the
+  ernie-local vha_inv_rope_fp8_quant is a plain @triton.jit not in the
+  warmup registry. Both 40g jobs resubmitted post-fix.
