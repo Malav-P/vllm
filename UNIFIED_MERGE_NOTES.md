@@ -608,3 +608,16 @@ wiring level:
 - Both 40g jobs resubmitted post-fix. glm53 5702307 leg C ran its full
   battery clean (unified_ab_report verdict on results dir: no red flags
   vs the 5702235/5702183 baselines).
+
+### Stage 1 incident log, cont. (12-13, wave 8)
+
+- **glm53 40g 5702310 leg U**: KDA kernel now compiles (wave-7 fix
+  confirmed); next failure is flat_kv_row_view's assert "block stride
+  is not a whole number of rows" in profile_run — the allocator padded
+  blocks so kv_cache.stride(0) % head_dim != 0. Every other sparse MLA
+  backend declares the flat-row contract via customize_spec ->
+  align_blocks_to_rows; the trunk-era TritonMLASparseBackend predates
+  the hook so the merged tree never published it. Fixed in 4e0be8bdb9
+  (customize_spec override). Both 40g jobs cycled: 5702316 glm53,
+  5702317 ernie (ernie also picks up wave-7's _prepare_and_attn_fn
+  wiring, untested on GPU yet).
