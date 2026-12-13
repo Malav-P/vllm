@@ -13,6 +13,16 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 
+# Satfinite e4m3fn encodings of the pad values fp8 `pack_seq_triton` callers
+# use. Triton cannot compile fp8e4nv pointers below sm89, so the launcher
+# below moves fp8 tensors through their uint8 view and pads with these bytes
+# instead — byte-identical to what the fp8-typed kernel stores on sm89+
+# (`cvt.rn.satfinite` maps -inf to -448 = 0xFF; 0 stays 0x00).
+_FP8_E4M3_PAD_BYTES: dict[float, int] = {
+    0.0: 0x00,
+    -float("inf"): 0xFF,
+}
+
 
 class PackSeqTritonKernel(VllmTritonJitKernel["PackSeqTritonKernel.CompileKey"]):
     @dataclass(frozen=True, slots=True)
@@ -137,13 +147,30 @@ class PackSeqTritonKernel(VllmTritonJitKernel["PackSeqTritonKernel.CompileKey"])
         block_t: int,
         block_d: int,
     ) -> LaunchSpec:
+        # Packing fp8 is a pure byte gather + pad, so run it on the uint8
+        # view (SM80-safe; an fp8-typed pointer fails Triton compilation
+        # below sm89, see `mqa_logits_triton`). The float pad would also
+        # need an in-kernel fp32->fp8 cast there; use the satfinite byte.
+        x_ptr, out_ptr = x_reshaped, out
+        if x_reshaped.dtype == torch.float8_e4m3fn:
+            try:
+                pad_value = _FP8_E4M3_PAD_BYTES[float(pad_value)]
+            except KeyError:
+                raise ValueError(
+                    "fp8 pack supports only the pad values 0 and -inf, got "
+                    f"{pad_value!r}"
+                ) from None
+            pad_is_uint8 = True
+            x_ptr = x_reshaped.view(torch.uint8)
+            out_ptr = out.view(torch.uint8)
         grid = (
             lengths.shape[0],
             triton.cdiv(Lmax, block_t),
             triton.cdiv(D, block_d),
         )
         return grid, dict(
-            x_ptr=x_reshaped,
+            x_ptr=x_ptr,
+            out_ptr=out_ptr,
             lengths_ptr=lengths,
             PAD_VALUE=pad_value,
             PAD_IS_UINT8=pad_is_uint8,
