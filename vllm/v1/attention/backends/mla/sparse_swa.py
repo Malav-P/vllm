@@ -190,6 +190,18 @@ class DeepseekSparseSWABackend(AttentionBackend):
             )
 
             return DeepseekV4CPUSparseSWAMetadataBuilder
+        # CUDA SM8x (Ampere) reuses the ROCm ragged Triton decode kernels,
+        # which consume the ragged SWA metadata that builder adds. Upstream's
+        # dispatch only knows ROCm here; without this branch the plain builder
+        # runs and `forward_mqa` dies on `decode_swa_ragged_indices`.
+        if current_platform.is_cuda() and not current_platform.has_device_capability(
+            90
+        ):
+            from vllm.models.deepseek_v4.amd.rocm import (
+                DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
+            )
+
+            return DeepseekV4ROCMAiterSparseSWAMetadataBuilder
         return DeepseekSparseSWAMetadataBuilder
 
 
