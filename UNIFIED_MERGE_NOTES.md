@@ -808,3 +808,19 @@ wiring level:
   .npz unless the tmp name already ends with it; engine warmup fires
   forward hooks (~500 records) that differ between trees — the pause
   file aligns occurrence counts.
+
+## Stage 1 verdict: ernie 40g A/B 5702971 — PASS (12-13, post 1f6b22ebce)
+
+- Needles 15/15 both legs (was 6/15 pre-fix). Coherency (fact/arith/
+  reason/zh/code/longform) coherent on both legs. Prefill ceilings
+  parity (14.2k/32.5k/88.6k vs 14.9k/33.4k/85.1k t/s). Decode conc1
+  63 vs 61 t/s, conc32 921 vs 930 t/s. Engines clean, no tracebacks.
+- Greedy 3/8 same-seq (C-vs-C floor 7-8/8): residual kernel-numerics
+  drift, every diverging output coherent/fluent/on-task, lp dmax ~1.5
+  on free-continuation prompts (temp-0 over 160 tok); same accepted
+  class as glm53 leg-U drift, and the model serves temp 1.0 in prod.
+- conc=8 in 5702971 leg U read ~30 t/s/stream (vs C 44-50): rerun job
+  5703027 (same boot, 3 recorded passes) measured 44-50 every pass —
+  single-sample noise from staggered temp-1.0 stream lengths. PASS.
+- Ernie 40g stage-1 CLOSED. Remaining stage-1: glm53 5702236,
+  inkling 5702232, ernie 80g 5702207 (queued).
