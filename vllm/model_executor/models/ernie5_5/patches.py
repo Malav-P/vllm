@@ -135,8 +135,15 @@ def _patch_speculative_config() -> None:
 
     orig_override = SpeculativeConfig.hf_config_override
 
-    def hf_config_override(hf_config):
-        return orig_override(_ernie5_hf_config_override(hf_config))
+    def hf_config_override(hf_config, transformers_mtp_overrides=None):
+        # upstream compose_draft_hf_overrides() partial-binds
+        # transformers_mtp_overrides onto this callable for every draft
+        # ModelConfig; the wrapper must accept and forward it (upstream-only
+        # kwarg, added after the trunk merge base).
+        return orig_override(
+            _ernie5_hf_config_override(hf_config),
+            transformers_mtp_overrides=transformers_mtp_overrides,
+        )
 
     # compose_draft_hf_overrides hands this function to the draft ModelConfig,
     # which is pickled to engine-core processes; keep it importable by name.
