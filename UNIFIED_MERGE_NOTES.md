@@ -444,3 +444,31 @@ host. Prerequisites:
   (ernie55-flash-40g.toml; perf NOT comparable to TP4 production numbers —
   validation gate only); inkling2-small 367 GB/TP8 = 46 GB/GPU impossible on
   40 GB. Both 40g legs run the SAME variant toml for internal fairness.
+
+### Stage 1 incident log, cont. (12-12/13, wave 2-3)
+
+Wave 2 (jobs 5702228/5702229, after the mtp_validation restore):
+- **glm53 leg U**: upstream's glm5next common model gates
+  Glm5NextForConditionalGeneration multimodal preprocessing behind the
+  Rust frontend → ValueError _RUST_FRONTEND_REQUIRED. Fix: leg U serves
+  with --limit-mm-per-prompt {'image':0,'video':0} (text-only parity
+  translation; trunk leg C has no gate). Jobs cycled.
+- **ernie leg U**: upstream's v2 deepseek_v4 attention base derives
+  compress_ratio from config.layer_types + compress_rates (type-keyed,
+  an upstream-only addition) — Ernie5_5Config only had the legacy
+  compress_ratios list → AttributeError at model build. Fix:
+  _sync_layer_types() bridge in cc04cd3064 (upstream vocabulary:
+  heavily_compressed_attention / compressed_sparse_attention).
+- **ernie plugin seams** (dc923d0d1e): hf_config_override wrapper now
+  accepts/forwards upstream's transformers_mtp_overrides kwarg (the ernie
+  plugin patches SpeculativeConfig globally, so the trunk-era single-arg
+  wrapper broke ALL spec-decode serves — glm53 died in config parse);
+  renderer imports moved to vllm.renderers.chat_utils.
+- **client-side** (inference repo 49ff3cefff): ernie_bench.py had NO auth
+  (every cell 401'd) + ERNIE_BENCH_MAX_IN clamp; decay sweep lengths
+  capped for the 65536-len 40g toml; inkling job aliases
+  NUMEQ_API_KEY=VLLM_API_KEY (bench_stream_decode reads that name).
+
+Live after wave 3 cycle: 5702236 glm53 80g + 5702232 inkling 80g +
+5702207 ernie 80g queued; 5702237 glm53 40g + 5702238 ernie 40g fresh
+paired reruns. 5702233/5702235 leg C baselines ran with fixed clients.
