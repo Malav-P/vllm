@@ -51,6 +51,10 @@ def _warm_pp_post_update(model_runner: GPUModelRunner) -> None:
     exact serving specialization here so the first real launch is an
     in-process cache hit. (The same kernel loads in ~4 s standalone, so
     the block is specific to loading during the first inference step.)
+    The specialization must match arg-for-arg: Triton's cache key covers
+    every pointer param's None-vs-tensor status, so ``draft_tokens_out``
+    must be the real ``req_states.draft_tokens`` tensor that
+    ``postprocess_sampled`` always passes, not None.
 
     All-(-1) ``idx_mapping`` keeps the launch side-effect-free: the kernel
     filters rows with negative state indices before any store.
@@ -61,30 +65,37 @@ def _warm_pp_post_update(model_runner: GPUModelRunner) -> None:
 
     req_states = model_runner.req_states
     device = model_runner.device
-    n = 1
-    # Mirror the PP receive's tensor specs (pp_utils.PPHandler.receive):
-    # sampled int64 [num_reqs, 1], num_sampled/num_rejected int32, and the
-    # input batch's int64 idx_mapping. The req_states tensors are passed
-    # directly so their dtypes/strides (incl. the UVA all_token_ids) match
-    # serving exactly.
-    idx_mapping = torch.full((n,), -1, dtype=torch.int64, device=device)
-    sampled_tokens = torch.zeros(n, 1, dtype=torch.int64, device=device)
-    num_sampled = torch.zeros(n, dtype=torch.int32, device=device)
-    num_rejected = torch.zeros(n, dtype=torch.int32, device=device)
-    post_update(
-        idx_mapping,
-        req_states.num_computed_tokens.gpu,
-        req_states.last_sampled_tokens,
-        None,  # output_bin_counts: non-last-rank serving value
-        sampled_tokens,
-        num_sampled,
-        num_rejected,
-        None,  # query_start_loc: postprocess_sampled default on this path
-        req_states.all_token_ids.gpu,
-        req_states.total_len.gpu,
-        None,  # draft_tokens
-        None,  # draft_tokens_out
-    )
+    # Mirror the PP receive's construction (pp_utils.PPHandler.receive):
+    # sampled int64 [num_reqs, 1] (non-spec sample_len), num_sampled/
+    # num_rejected as the two rows of one int32 [2, num_reqs] buffer
+    # (unbind views!), and the input batch's int64 idx_mapping. Triton's
+    # cache key includes each pointer's 16-byte-divisibility, so the
+    # unbind offset num_reqs*4 matters: warm both alignment classes
+    # (n=1 -> num_rejected unaligned, n=4 -> aligned). num_sampled=0
+    # keeps every store behind its guard, so both launches are
+    # side-effect-free; the kernel filters the -1 idx rows anyway.
+    for n in (1, 4):
+        idx_mapping = torch.full((n,), -1, dtype=torch.int64, device=device)
+        sampled_tokens = torch.zeros(n, 1, dtype=torch.int64, device=device)
+        combined = torch.zeros(2, n, dtype=torch.int32, device=device)
+        num_sampled, num_rejected = combined.unbind(dim=0)
+        post_update(
+            idx_mapping,
+            req_states.num_computed_tokens.gpu,
+            req_states.last_sampled_tokens,
+            None,  # output_bin_counts: non-last-rank serving value
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            None,  # query_start_loc: postprocess_sampled default on this path
+            req_states.all_token_ids.gpu,
+            req_states.total_len.gpu,
+            None,  # draft_tokens: None without spec decode
+            # Real tensor even with no drafts: postprocess_sampled passes
+            # req_states.draft_tokens unconditionally, and the cache key
+            # includes the None-vs-tensor status of pointer params.
+            req_states.draft_tokens,
+        )
     torch.accelerator.synchronize()
 
 
