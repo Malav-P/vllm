@@ -1100,7 +1100,12 @@ def fused_q(
 
     # The kernel stores e4m3fn bytes (SM80 Triton has no fp8e4nv convert).
     index_q_u8 = index_q_fp8.view(torch.uint8)
-    mqa_q_fp8_arg = mqa_q_fp8.view(torch.uint8) if quantize_mqa else mqa_q_fp8
+    # Always a uint8 view. On the bf16-query path mqa_q_fp8 is the bf16
+    # q_pe placeholder and pid==2's pack store is dead at runtime, but
+    # Triton does not prune `if not QUANTIZE_MQA: return` — the store still
+    # compiles against this pointer, and its fp8 value must bitcast to an
+    # 8-bit element type (bf16 would be an illegal 8->16 bitcast).
+    mqa_q_fp8_arg = mqa_q_fp8.view(torch.uint8)
     use_pdl = current_platform.is_arch_support_pdl()
     pdl_kwargs = (
         {"USE_PDL": use_pdl, "launch_pdl": True} if use_pdl else {"USE_PDL": use_pdl}
