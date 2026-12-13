@@ -824,3 +824,171 @@ wiring level:
   single-sample noise from staggered temp-1.0 stream lengths. PASS.
 - Ernie 40g stage-1 CLOSED. Remaining stage-1: glm53 5702236,
   inkling 5702232, ernie 80g 5702207 (queued).
+
+## Wave 17: stage-3 GH200 boot fixes (12-13, jobs 5703118/29/30/33 → 5703141-44)
+
+- **Launcher (not a seam)**: gh200-legu-launch.py set
+  os.environ["PYTHONPATH"] after interpreter start — Python never
+  re-reads it, so the in-script `import vllm` hit the venv
+  site-packages wheel and the tree assert fired (all four 14:32-14:35
+  runs). Fix: `sys.path.insert(0, UNIFIED_ARM)` in-process; the env
+  var stays for the execvp'd vllm CLI + children. Post-fix inkling
+  leg-U boots: KV 786k tok, 152.8 t/s single-stream decode.
+- **Seam (fix 163c99bdf1)**: glm53-w4a8 PP=6 leg-U rank0 died in
+  DeepseekV2MoE.__init__ —
+  `AttributeError: 'DeepseekV2MoE' object has no attribute
+  'is_fused_shared_expert_enabled'`. The SM80 glm53-flash branch
+  (8b995e2e38) accidentally reverted upstream #51695's hunk to the
+  AMD-only `is_fusion_moe_shared_experts_enabled` instance attr while
+  the `fuse_shared_experts=` call site kept the new name; the unify
+  merge carried the revert. GH200-only seam — glm53's 630GB weights
+  never fit the x86 stage-1 A/B nodes. Fix restores the upstream
+  attribute block + both conditionals in deepseek_v2.py.
+- **Leg C (not a seam)**: kronos CLI at /misc/home3/.../bin/kronos is
+  x86-64; GH200 is aarch64 → "cannot execute binary file". Use
+  cli/kronos/target/aarch64-unknown-linux-musl/release/kronos
+  (built 12-07 alongside the x86 one).
+- qwen4/gh200 leg U blocked on Qwen4Moe naming seam — investigation
+  in flight (checkpoint arch Qwen4MoeForConditionalGeneration /
+  model_type qwen4_moe + transformers 5.26.0.dev0 vs our pin's
+  Qwen4Exp* / transformers 5.23.0). Slot is status=staged (no
+  production leg C yet); see qwen4 section when resolved.
+
+## qwen4/gh200 leg U — DEFERRED to next pin bump (12-13)
+
+- Released Qwen4-35B-A3B-FP8 declares arch `Qwen4MoeForConditionalGeneration`
+  / model_type `qwen4_moe` (+`qwen4_moe_text`), transformers_version
+  5.26.0.dev0. Our pin (ab18334a4, 11-21) and the whole unified tree
+  register only `Qwen4Exp*`; fresh upstream main (#71308) adds the alias
+  in **#71659 "[Model] Add Qwen4 MoE" (12-05, 95 files, +5437/−836)**:
+  registry alias Qwen4MoeForConditionalGeneration → qwen4_exp
+  Qwen4ExpForConditionalGeneration, a transformers compat shim in
+  vllm/transformers_utils/config.py (rewrites qwen4_moe→qwen4_exp
+  model_types in the config dict, so transformers 5.23.0 suffices), NEW
+  qsa_nvfp4.py (561 lines — the slot's nvfp4 KV path) + qsa_hisparse.py,
+  hc/qsa op rewrites WITH csrc kernel changes (fused_gdn_decode,
+  hc_down_silu.cu, hc_up_gate_mix.cu), and new qwen4 parsers/renderers.
+- The recipe itself says min_vllm_version 0.36.0, nightly_required: true.
+  Our arm leg-U stack's 12 .so's are built from the 11-21 nightly; a
+  python-only cherry-pick would call post-#71659 csrc ABIs against old
+  .so's. Serving this checkpoint at the current pin = pin bump + arm
+  wheel rebuild, not a merge seam. DEFER until the next pin
+  consolidation (which the qwen4 recipe requires anyway).
+- Slot status: staged — SIF vllm-qwen4-arm64.sif built 12-10 (10.4GB,
+  digest-pinned) but smoke submit never passed; no production leg C
+  exists to A/B against yet. When the slot is activated it will ride a
+  ≥0.36 image and the A/B should happen at that pin's consolidation.
+- Weights staged: /hpnobackup2/.../models--Qwen--Qwen4-35B-A3B-FP8
+  (33 shards, ~57GB; config carries vision fields — multimodal arch).
+
+## Wave 18: glm53 GH200 round-3 — fused_q fp8 store seam (12-13, 5703146 → 5703203)
+
+- Round 2 (5703146) cleared the DeepseekV2MoE boot error but rank 0 died
+  in profile_run: `_fused_q_kernel` Triton compile failure —
+  `cannot cast fp8e4nv[constexpr[128]] to <['128'], uint8>` at the
+  index_q fp8 store (vllm/models/deepseek_v32/common/kernels.py).
+- Root cause is the 659397dcb8 merge itself, not either parent:
+  - p1 (ab18334a4 pin): hardware `.to(fp8)` VALUES + TYPED fp8 pointer
+    args (compiles on SM90 — production SIF runs this).
+  - p2 (all-models-a100, 1323470807): software `_encode_e4m3fn_u8`
+    u8 VALUES + uint8-view pointer args (compiles on SM80 — the
+    glm53-a100-dcp branch's validated form).
+  - merge: `_to_fp8` = encode→**bitcast to typed fp8** values, but kept
+    p2's **uint8-view** pointers. Typed value into uint8 pointer needs
+    an implicit fp8→uint8 store cast, which Triton's semantic layer
+    rejects. Neither parent ever produced this combination, and glm53
+    (only deepseek_v32-family model in the A/B set) fits no x86 A100-40g
+  node and no earlier GH200 leg-U boot got past model init — so the seam
+  compiled nowhere until 5703146.
+- Fix (commit **9334ad2c79**, synced to unified-arm): bitcast the fp8
+  value to the store pointer's element type at the three fused_q fp8
+  store sites (pid2 ql_nope pack, pid0 q_pe pack ×2, pid1 index_q).
+  Byte-identical output, legal on every arch incl. SM80, compiles under
+  old and new Triton. The norm_rope / indexer cache-write kernels are
+  type-matched already (launchers pass typed fp8 views, lines ~614/649).
+- **unified-arm .so overlay near-miss**: syncing unified-arm with
+  `rsync -a --delete` from worktrees/unified clobbers the 12 aarch64
+  .so overlays with the x86 build artifacts (they're gitignored, so
+  they live only in the trees). Done once by accident during this wave;
+  restored by re-copying the 12 .so's from
+  wheels-arm/venv-arm/.../site-packages/vllm (verified AArch64, set
+  parity). Rule: after ANY full rsync into unified-arm, re-overlay the
+  12 .so's (or rsync with `--exclude='*.so'`). RUNBOOK pitfall added.
+- Round 3 submitted as **5703203** (K6n, 6 nodes, PP=6).
+
+### Wave 18 addendum: round-3 follow-up (12-13, 5703203 → 5703204)
+
+- 9334ad2c79 cleared the pid==1 index_q store, but round 3 (5703203)
+  failed one step earlier in the same kernel's pid==2 branch:
+  `ValueError: Cannot bitcast data-type of size 8 to ... 16` — the new
+  fp8→element_ty bitcast against a **bf16** mqa_q_fp8_ptr.
+- Mechanism (explains round 2 too): with QUANTIZE_MQA=False (FlashMLA
+  sparse, bf16 query — glm53 GH200) the caller passes the bf16 q_pe
+  placeholder as mqa_q_fp8_ptr, and Triton does NOT statically prune
+  `if not QUANTIZE_MQA: return` (unlike the direct `if QUANTIZE_MQA:`
+  in pid==0, which does prune) — the dead pack store still compiles
+  against the placeholder. In round 2 it compiled as a numeric
+  fp8→bf16 cast (harmless dead code); the bitcast made it an illegal
+  8→16.
+- Fix **67620344d8**: always pass a uint8 view for mqa_q_fp8_arg
+  (byte view of the bf16 placeholder when not quantizing; never
+  written, pid==2 returns at runtime) so every compiled path has an
+  8-bit element type. Round 4 = 5703204.
+- Triton pruning asymmetry is now a known trap for this file: negated
+  constexpr guards (`if not X: return`) keep downstream code in the
+  compile — any store in such a region must type-check against the
+  placeholder actually passed, not just the live-path types.
+
+### Wave 19: glm53 GH200 round-4/5 leg-U stall — first-launch module load (12-13, 5703204/5703290)
+
+- Round 4 (5703204) booted fully healthy for the first time but died on
+  the first probe request: `TimeoutError: RPC call to sample_tokens
+  timed out` exactly 300 s in. Round 5 (5703290) reproduced it with a
+  py-spy stall watchdog (dumps at +90/150/240 s, SIGABRT-faulthandler
+  at +260 s) added to pbs/gh200-unified-ab.pbs.
+- py-spy verdict: ranks 1–4 (all non-last PP ranks) blocked for 240+ s
+  inside `CompiledKernel._init_handles` → Triton `loadBinary` → CUDA
+  driver module load (`cuModuleLoadData`), on the FIRST launch of
+  `_post_update_kernel` (v1/worker/gpu/input_batch.py) during the first
+  real decode step. Rank 5 (last) had finished sample_tokens but its
+  AsyncOutput copy-event never fired; the engine only waits on
+  rank-5 responses (output_rank = last PP rank), so its 300 s dequeue
+  timeout killed the engine.
+- Why only non-last ranks: they first run post_update when consuming a
+  received sampled-token slot pp_size steps after scheduling — no
+  warmup step reaches it, so the first compile+module load lands mid-
+  inference. The last rank fires the kernel during warmup (its own
+  sampling path), loads the module at boot, and proceeds fine; single-
+  GPU models (qwen38/inkling leg U) likewise pass. A standalone repro
+  (glm53/debug/repro_post_update.py, 5703303) compiles + loads in 4 s,
+  so the block is specific to loading during the first inference step,
+  not the kernel or venv.
+- Fix: `_warm_pp_post_update()` in v1/worker/gpu/warmup.py — warm the
+  exact serving specialization at boot (all-(-1) idx_mapping keeps the
+  launch side-effect-free; real req_states tensors pin dtypes/strides).
+  Round 6 = next submit of pbs/gh200-unified-ab.pbs.
+- Residual risk (open): the underlying cuModuleLoadData-during-first-
+  inference block is not root-caused (GIL released inside loadBinary;
+  could not split cuModuleLoadData from the attribute calls). ANY
+  other kernel that first launches during inference on a non-last PP
+  rank can hit the same block. Watch jit_monitor warnings on PP serves.
+
+### Stage-3 verdicts so far (GH200, K6n)
+
+- inkling2-mini gh200: **PASS** (C-vs-U tokens ALL SAME, worst
+  |dlogprob| 0.0000).
+- qwen38 gh200 + gh200swift: **PASS** (5703304/5703305; tokens ALL
+  SAME, gen |dlogprob| ≤ 0.0014). Prefill echo-logprobs drift on the
+  1701-token prompt (mean ~0.11, 41/1725 positions >1 nat, max ~16–19)
+  — expected cross-version delta (leg C = production v0.31.0 image,
+  leg U = 0.32.0rc1.dev3102); scattered, non-growing, greedy outputs
+  identical, C-vs-C deterministic at 0.0000. chunk_cross (~1900 tok)
+  skipped: the production image leaves ~1.6 GiB free and the echo-
+  logprobs log_softmax needs 2.9 GiB → engine OOM death (baseline
+  fragility, not a candidate regression; PP_PROBE_PROMPTS subset added
+  to bench/pp_probe.py).
+- glm53 PP=6: leg C stable across rounds (48.2–48.5 t/s decode, KV
+  968,768 tok / 3.70x @262k, C-vs-C noise 0.0004–0.0007); leg U
+  pending round 6 after the wave-19 warm fix. Leg-U KV is 441k tok /
+  1.68x — half of leg C — worth investigating after the hang is fixed.
+- qwen4 gh200: DEFERRED to next pin bump (upstream #71659).
