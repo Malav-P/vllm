@@ -843,12 +843,15 @@ def _fused_q_kernel(
                     mask=ql_nope_mask,
                 ).to(tl.float32)
                 ql_nope_fp8 = _to_fp8(ql_nope / scale, USE_FNUZ)
+                # mqa_q_fp8_ptr is a uint8 view (SM80 signature), so bitcast
+                # the typed fp8 value to the pointer's element type — an
+                # implicit fp8->uint8 store cast is rejected by Triton.
                 tl.store(
                     mqa_q_fp8_ptr
                     + tok_idx * mqa_q_fp8_stride0
                     + q_head_idx * mqa_q_fp8_stride1
                     + ql_nope_off,
-                    ql_nope_fp8,
+                    ql_nope_fp8.to(mqa_q_fp8_ptr.dtype.element_ty, bitcast=True),
                     mask=ql_nope_mask,
                 )
         return
@@ -886,13 +889,16 @@ def _fused_q_kernel(
                 r1 = x1 * cos - x2 * sin
                 r2 = x2 * cos + x1 * sin
                 if QUANTIZE_MQA:
+                    # uint8 view pointer: bitcast, see the pid==2 branch.
                     tl.store(
                         mqa_q_fp8_ptr
                         + tok_idx * mqa_q_fp8_stride0
                         + q_head_idx * mqa_q_fp8_stride1
                         + QL_NOPE_DIM
                         + rot_off * 2,
-                        _to_fp8(r1 / scale, USE_FNUZ),
+                        _to_fp8(r1 / scale, USE_FNUZ).to(
+                            mqa_q_fp8_ptr.dtype.element_ty, bitcast=True
+                        ),
                     )
                     tl.store(
                         mqa_q_fp8_ptr
@@ -901,7 +907,9 @@ def _fused_q_kernel(
                         + QL_NOPE_DIM
                         + rot_off * 2
                         + 1,
-                        _to_fp8(r2 / scale, USE_FNUZ),
+                        _to_fp8(r2 / scale, USE_FNUZ).to(
+                            mqa_q_fp8_ptr.dtype.element_ty, bitcast=True
+                        ),
                     )
                 else:
                     # bf16 query: write the RoPE'd q_pe unquantized.
@@ -960,12 +968,13 @@ def _fused_q_kernel(
 
         # Index Q Quantize (from registers)
         index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
+        # uint8 view pointer: bitcast, see the fused_q pid==2 branch.
         tl.store(
             index_q_fp8_ptr
             + tok_idx * index_q_fp8_stride0
             + head_idx * index_q_fp8_stride1
             + index_q_block,
-            index_q_fp8,
+            index_q_fp8.to(index_q_fp8_ptr.dtype.element_ty, bitcast=True),
         )
 
         # Index weights update
