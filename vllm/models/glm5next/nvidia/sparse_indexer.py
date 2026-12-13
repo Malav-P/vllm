@@ -41,6 +41,7 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
     has_deep_gemm,
+    is_deep_gemm_supported,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
@@ -425,6 +426,9 @@ def sparse_attn_indexer_kpool(
 
             # Rows per dense logits call under the logits budget.
             dense_rows = dense_logits_rows(chunk.max_seqlen_k)
+            # None for compressed logits (DeepGEMM/fused_mqa_topk); the
+            # full-format Triton fallback sets per-row starts for the top-k.
+            row_starts: torch.Tensor | None = None
             if chunk.local_total_seq_lens == 0:
                 logits = q_slice.new_empty((num_rows, 0), dtype=torch.float32)
                 topk_dst.fill_(-1)
@@ -449,31 +453,60 @@ def sparse_attn_indexer_kpool(
                 # One pass also for 0 rows: the merge is collective.
                 for sub in range(0, max(1, num_rows), dense_rows):
                     rows = slice(sub, min(sub + dense_rows, num_rows))
-                    q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
-                        q_slice_cast[rows],
-                        q_scale_slice[rows] if q_scale_slice is not None else None,
-                        prefill_weights[row_start + rows.start : row_start + rows.stop],
-                        logits_dtype,
-                    )
-                    # Compressed: row i starts at K position cu_seqlen_ks[i].
-                    row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                    logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
-                            (k_quant_cast, k_scale_cast),
-                            chunk_weights,
-                            cu_seqlen_ks[rows],
-                            cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
-                            logits_dtype=logits_dtype,
-                        ),
-                        row_ends,
-                    )
-                    if logits.shape[1] == 0:
-                        topk_dst[rows].fill_(-1)
+                    if is_deep_gemm_supported():
+                        q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
+                            q_slice_cast[rows],
+                            q_scale_slice[rows]
+                            if q_scale_slice is not None
+                            else None,
+                            prefill_weights[
+                                row_start + rows.start : row_start + rows.stop
+                            ],
+                            logits_dtype,
+                        )
+                        # Compressed: row i starts at K position cu_seqlen_ks[i].
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        logits = as_fp32_logits(
+                            fp8_fp4_mqa_logits(
+                                (q_slice_cast[rows], q_scale_rows),
+                                (k_quant_cast, k_scale_cast),
+                                chunk_weights,
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                chunk.max_seqlen_k,
+                                logits_dtype=logits_dtype,
+                            ),
+                            row_ends,
+                        )
+                        if logits.shape[1] == 0:
+                            topk_dst[rows].fill_(-1)
+                        else:
+                            get_indexer_topk(topk_backend).forward_prefill(
+                                logits, None, row_ends, topk_dst[rows], select_k
+                            )
                     else:
+                        # SM80/SM121 Triton fallback (DeepGEMM unavailable).
+                        # Full-format logits: column j is K position j, so the
+                        # top-k gets explicit row starts/ends. The FP8 Q scale
+                        # is folded into the weights by the Q quantization.
+                        from vllm.v1.attention.ops.mqa_logits_triton import (
+                            fp8_mqa_logits_triton,
+                        )
+
+                        row_starts = cu_seqlen_ks[rows]
+                        row_ends = cu_seqlen_ke[rows]
+                        logits = fp8_mqa_logits_triton(
+                            q_slice_cast[rows],
+                            (k_quant_cast, k_scale_cast),
+                            prefill_weights[
+                                row_start + rows.start : row_start + rows.stop
+                            ],
+                            row_starts,
+                            row_ends,
+                            clean_logits=False,
+                        )
                         get_indexer_topk(topk_backend).forward_prefill(
-                            logits, None, row_ends, topk_dst[rows], select_k
+                            logits, row_starts, row_ends, topk_dst[rows], select_k
                         )
             # Local pool ids -> request-relative global pool ids.
             _merge_dcp_topk_global(
@@ -483,7 +516,7 @@ def sparse_attn_indexer_kpool(
                 dcp_rank,
                 dcp_world_size,
                 pool_cp_interleave,
-                row_starts=None,
+                row_starts=row_starts,
                 logits_dtype=logits_dtype,
                 num_positions=max_pool_len,
             )
@@ -685,27 +718,50 @@ def sparse_attn_indexer_kpool(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        padded_q_scale, decode_weights = mqa_logits_mx_inputs(
-            padded_q_quant_cast,
-            padded_q_scale,
-            padded_weights[:num_padded_tokens],
-            logits_dtype,
-        )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
-            fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
+        if is_deep_gemm_supported():
+            padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+                padded_q_quant_cast,
+                padded_q_scale,
+                padded_weights[:num_padded_tokens],
+                logits_dtype,
+            )
+            # SM100 decode is varlen: one row and context length per token.
+            logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
+                fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_pool_len,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                ),
+                seq_lens.view(-1),
+            )
+        else:
+            # SM80/SM121 Triton fallback (DeepGEMM unavailable). Downstream
+            # top-k reads only up to `seq_lens`, so size the buffer to the
+            # active batch max rather than the configured model max.
+            from vllm.v1.attention.ops.mqa_logits_triton import (
+                fp8_paged_mqa_logits_triton,
+            )
+
+            # The fallback expects [NB, BS, 1, HD+4]; squeeze the H=1 heads
+            # dim a 5D BNHC allocator may insert.
+            kv_cache_4d = kv_cache
+            if kv_cache_4d.ndim == 5:
+                kv_cache_4d = kv_cache_4d.squeeze(1)
+            logits = fp8_paged_mqa_logits_triton(
+                padded_q_quant_cast,
+                kv_cache_4d,
+                padded_weights[:num_padded_tokens],
                 seq_lens,
                 decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_pool_len,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
-        )
+                max_model_len=attn_metadata_narrowed.max_seq_len,
+                clean_logits=False,
+            )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
         # then expand each pool back to its kpool tokens.
