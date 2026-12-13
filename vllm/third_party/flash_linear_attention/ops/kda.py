@@ -208,6 +208,8 @@ def layer_norm_gated_fwd_kernel(
     rstd,  # pointer to the 1/std
     eps,  # epsilon to avoid division by zero
     T,  # number of rows in x
+    H: tl.constexpr,  # number of heads
+    g_stride_n: tl.constexpr,
     D: tl.constexpr,  # number of columns in x
     BT: tl.constexpr,
     BD: tl.constexpr,
@@ -365,10 +367,15 @@ def layer_norm_gated_fwd(
     out_dtype: torch.dtype = None,
     residual_dtype: torch.dtype = None,
     is_rms_norm: bool = False,
+    H: int = 1,
+    g_stride_n: int | None = None,
 ):
     if residual is not None:
         residual_dtype = residual.dtype
     T, D = x.shape
+    if g_stride_n is None:
+        g_stride_n = D
+    assert T % H == 0
     if residual is not None:
         assert residual.shape == (T, D)
     if weight is not None:
@@ -410,6 +417,8 @@ def layer_norm_gated_fwd(
             rstd=rstd,
             eps=eps,
             T=T,
+            H=H,
+            g_stride_n=g_stride_n,
             D=D,
             BD=BD,
             BT=BT,
@@ -453,7 +462,16 @@ def rms_norm_gated(
     x_shape_og = x.shape
     # reshape input data into 2D tensor
     x = x.contiguous().reshape(-1, x.shape[-1])
-    g = g.contiguous().reshape(-1, g.shape[-1])
+    D = x.shape[-1]
+    # The tiled kernel supports row-strided gates; kernel1 does not.
+    if D <= 512:
+        H = 1 if g.ndim == 2 else g.shape[-2]
+        g = g.view(-1, H, D)
+        g_stride_n = g.stride(0)
+    else:
+        g = g.contiguous()
+        H = 1
+        g_stride_n = D
     if residual is not None:
         assert residual.shape == x_shape_og
         residual = residual.contiguous().reshape(-1, residual.shape[-1])
@@ -472,6 +490,8 @@ def rms_norm_gated(
         residual=residual,
         residual_dtype=residual_dtype,
         is_rms_norm=True,
+        H=H,
+        g_stride_n=g_stride_n,
     )
     y = y.reshape(x_shape_og)
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
