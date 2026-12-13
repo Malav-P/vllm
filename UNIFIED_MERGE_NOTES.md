@@ -769,3 +769,42 @@ wiring level:
   adaptive_splits=False) the semantics are identical to trunk's
   pre-merge call. Ernie 40g needs one more resubmit; 5702567 leg C
   stable.
+
+## Stage 1 incident log, cont. (12-13, wave 16 — SOLVED)
+
+- **ernie 40g leg U numeric divergence (5702569 onward)**: boots and
+  decodes but needles 6/15 vs C 15/15; greedy splits from the first
+  generated token; prefill prompt logprobs drift at ALL prompt lengths
+  (deterministic, token-content dependent). Long elimination campaign:
+  prefix-cache/manager seams, chunk planner, topk/indexer kernels,
+  Marlin csrc (KAB 5702667: dense + MoE marlin bit-identical
+  pin-vs-trunk), venv (5702716: unified tree under the SLOT venv still
+  diverges — the seam is in unified code), rms_norm/rotary/MarlinFP8/
+  config bridges — all refuted.
+- **Localization (layer-act probe 5702965)**: in-process LLM A/B with
+  per-module forward hooks (probe_layeract_mod via
+  model_class_overrides; warmup suppressed via pause file). FIRST
+  DIVERGENCE: attn layer 0 occurrence 0 (the 29-token prefill); every
+  token except position 0 diverges (rel up to 12%), error grows with
+  position, per-token norm preserved pre-GEMM — the signature of a
+  wrong rotation angle on the rope subspace.
+- **Root cause**: upstream moved the attention-output inverse RoPE
+  from the o_proj into forward_mqa (split-K decode reduce epilogue +
+  rocm_inverse_rope_rows_ settle for prefill rows); the shared ROCm
+  _o_proj and the dsv41 copy pass inverse_rope=False accordingly. The
+  ernie5_5 HCA mixin has its own inline bf16 o_proj that still called
+  rocm_inv_rope_einsum at the default (rotate) — Ernie5_5HCAAmpereAttention
+  inherits the settling forward_mqa, so every HCA output row was
+  inverse-rotated TWICE. (aiter disabled on CUDA → _wo_a_fp8_weight
+  None → fuse_inv_rope True → the settle really runs.) DSA layers use
+  a self-contained MLA path — unaffected. glm53 unaffected (glm5next
+  classes, not the dsv4 ROCm chain).
+- **Fix 1f6b22ebce**: `_attn_output_unrotated` ClassVar on the HCA
+  mixin (default False) set True on Ernie5_5HCAAmpereAttention; the
+  mixin's rocm_inv_rope_einsum call passes
+  `inverse_rope=not self._attn_output_unrotated`.
+- Probe artifacts: bench/results/20261212-unified-40g/5702965-layeract
+  (b/u npz + gen.json + compare.txt). npz gotchas: np.savez appends
+  .npz unless the tmp name already ends with it; engine warmup fires
+  forward hooks (~500 records) that differ between trees — the pause
+  file aligns occurrence counts.
