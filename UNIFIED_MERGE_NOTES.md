@@ -1040,3 +1040,46 @@ Round-6 side observations, carried forward:
 - expandable_segments OOM-mapping warnings during weight load on every
   rank (map 20 MiB, free 12 MiB) — benign (allocator retry) but noisy;
   comes with expandable_segments on the 95 GiB GH200 with 0.9 util.
+
+## Wave 21 (12-13): static-PP static irecv row-count mismatch — root cause of the all-idle deadlock
+
+Round 7 (job 5703319) validated the wave-20 fix — jit_monitor stayed
+silent, the kernel warm held — but leg U STILL hung at the first real
+request with a NEW signature: every CPU thread idle. Ranks 0-4 parked
+in worker_busy_loop (MessageQueue.dequeue) / EngineCore in
+collective_rpc.get_response; last rank's WorkerAsyncOutputCopy active
+in AsyncOutput.get_output -> copy_event.synchronize. Pure GPU-side /
+NCCL deadlock, no recompile, no module loading.
+
+Root cause (static analysis, commit 3e3a8a9470): upstream #66465
+(3f4fbd6fc9, "Support different CUDA graph padding across pipeline
+stages") — merged in the new base AFTER the static-PP design was
+written — slices the non-last-rank send to
+`[: input_batch.num_tokens]` (unpadded rows; each stage pads for its
+own CUDA graphs). The static-PP receiver still sized its irecvs by
+`input_batch.num_tokens_after_padding` and its comment asserted the
+sender's rows "equal it by symmetric dispatch (same captured graph
+buckets on every rank)" — exactly the assumption #66465 deleted. On
+any decode step whose graph bucket pads (batch_desc.num_tokens >
+num_tokens), the sender isends N rows while the receiver irecvs N_pad
+rows: mismatched NCCL counts, both sides wait forever, CPUs idle.
+
+Why "first request": step 1 (prefill) uses the shape-adaptive
+handshake send/receive (metadata carries actual shapes), so it
+survives; the hang lands on the FIRST DECODE STEP. Leg C never hangs
+because the overlay base predates #66465 — its sender still sends
+padded rows, matching its padded irecvs.
+
+Fix: size the static irecvs by `input_batch.num_tokens` (identical on
+every rank — same scheduler output; the same property the
+[:num_tokens] copy loop already relies on). Only the transport row
+count changed; the model_inputs slice keeps the padded count.
+
+Lesson: the static-PP design has an implicit CONTRACT — sender row
+count == receiver irecv row count — documented only in a comment on
+the receive side. Any upstream change to what the sender sends
+(padding policy, slicing, positions relay) silently breaks it, and
+the failure mode is a hang, not an error. When re-porting onto a new
+base, grep the base for changes to the send-side return path
+(`is not self.is_last_pp_rank` -> `return ... IntermediateTensors`)
+before trusting receive-side sizing comments.
