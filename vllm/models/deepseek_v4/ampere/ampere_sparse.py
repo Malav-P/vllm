@@ -30,3 +30,10 @@ class DeepseekV4AmpereMLAAttention(DeepseekV4ROCMAiterMLAAttention):
     """SM8x DeepSeek V4 attention: ROCm Triton path on CUDA Ampere."""
 
     backend_cls = DeepseekV4AmpereMLASparseBackend
+
+    def _uses_fp8_ds_mla_layout(self) -> bool:
+        # The ROCm base decides by cache_dtype (aiter uses fp8_ds_mla for
+        # everything but plain fp8_e4m3 rows); the Ampere Triton kernels read
+        # plain bf16/fp8 KV rows, so the ClassVar decides here. Subclasses
+        # (e.g. Ernie5_5HCAAmpereAttention) set it False for bf16 KV.
+        return self.use_fp8_ds_mla_layout
