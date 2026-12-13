@@ -37,11 +37,12 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .configs import Inkling2ModelConfig
 from .lora import add_linear_lora
@@ -236,22 +237,24 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        block_size = vllm_config.cache_config.block_size
-        if self.is_local:
-            return SlidingWindowSpec(
-                block_size=block_size,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_dim,
-                dtype=vllm_config.model_config.dtype,
-                sliding_window=self.sliding_window,
-            )
-        return FullAttentionSpec(
-            block_size=block_size,
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # Upstream v2 kv-cache interface: build a generic AttentionSpec and
+        # let the manager own the policy (trunk's FullAttentionSpec /
+        # SlidingWindowSpec classes no longer exist). Mirrors the nvidia
+        # sibling's _kv_cache_layer_config.
+        spec = AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
-            dtype=vllm_config.model_config.dtype,
+            dtype=kv_cache_dtype_str_to_dtype(
+                vllm_config.cache_config.cache_dtype, vllm_config.model_config
+            ),
         )
+        if self.is_local:
+            return SlidingWindowManager.layer_config(
+                spec, sliding_window=self.sliding_window
+            )
+        return FullAttentionManager.layer_config(spec)
 
     def _project(
         self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor

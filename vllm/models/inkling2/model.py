@@ -78,6 +78,20 @@ from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, conv_metadata
 from .vision import Inkling2VisionEncoder, VisionMetadata
 
 
+def _pad_cumulative_seqlens_buffer(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+) -> None:
+    # Pads a cu_seqlens replay buffer out to the capture size by repeating the
+    # last cumulative offset (trunk kept this in qwen2_5_vl; upstream deleted
+    # it, so it lives here now — inkling2 is its only consumer).
+    n = src.shape[0]
+    dst.zero_()
+    dst[:n].copy_(src)
+    if n < dst.shape[0]:
+        dst[n:] = src[-1]
+
+
 class Inkling2RMSNorm(nn.Module):
     """RMSNorm; ``num_inputs > 1`` stacks the weights of per-input norms (the
     block AttnRes mixes apply them in the same kernel)."""
@@ -586,10 +600,6 @@ class Inkling2ForConditionalGeneration(
     _graph_metadata_keys = ("meta", "patch_rows", "pixel_offsets", "pool_rows")
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
-        from vllm.model_executor.models.qwen2_5_vl import (
-            _pad_cumulative_seqlens_buffer,
-        )
-
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=[
