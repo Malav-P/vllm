@@ -1402,6 +1402,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 return seq_lens, block_table, decode_lens, num_decode_tokens, False
+            else:
                 # Variable decode lengths.
                 # Assume 4 requests with seq_lens [10, 7, 12, 0] (the final req is
                 # padding) and decode_lens [3, 1, 4, 0] in the below example comments.
