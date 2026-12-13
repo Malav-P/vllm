@@ -80,6 +80,7 @@ class Ernie5_5Config(PretrainedConfig):
             if compress_ratios is not None
             else [128] * (num_hidden_layers + num_nextn_predict_layers)
         )
+        self._sync_layer_types()
         self.hybrid_mla_num_attention_heads = hybrid_mla_num_attention_heads
         self.hybrid_mla_q_lora_rank = hybrid_mla_q_lora_rank
         self.hybrid_mla_kv_lora_rank = hybrid_mla_kv_lora_rank
@@ -130,6 +131,27 @@ class Ernie5_5Config(PretrainedConfig):
         kwargs.setdefault("head_dtype", "float32")
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
+    def _sync_layer_types(self) -> None:
+        """Bridge trunk's per-layer ``compress_ratios`` list onto upstream
+        deepseek_v4's type-keyed ``layer_types`` + ``compress_rates`` (the v2
+        attention base derives ``compress_ratio`` from those). ERNIE has two
+        layer kinds — HCA (ratio > 0) and DSA/sparse (ratio <= 0) — named with
+        upstream's own vocabulary so the SM100 CuteDSL membership guards also
+        see what they expect.
+        """
+        rates: dict[str, int] = {}
+        types: list[str] = []
+        for r in self.compress_ratios:
+            t = (
+                "compressed_sparse_attention"
+                if r <= 0
+                else "heavily_compressed_attention"
+            )
+            types.append(t)
+            rates.setdefault(t, r)
+        self.layer_types = types
+        self.compress_rates = rates
+
     @property
     def bundles_dspark_draft(self) -> bool:
         """Whether this is a target config whose checkpoint bundles a DSpark
@@ -145,6 +167,7 @@ class Ernie5_5Config(PretrainedConfig):
         self.num_hidden_layers = num_layers
         # The draft layers are HCA layers.
         self.compress_ratios = [max(self.compress_ratios)] * num_layers
+        self._sync_layer_types()
         self.first_k_dense_replace = 0
         if getattr(self, "mask_token_id", None) is None:
             self.mask_token_id = self.dspark_noise_token_id
