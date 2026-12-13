@@ -323,6 +323,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 aux_stream=indexer_aux_stream,
             )
 
+        # ernie5_5's HCA forward dispatches through this alias (it passes the
+        # callable to maybe_execute_in_parallel). Trunk also kept an MRV1
+        # eager fallback here; the unified tree is v2-only, so the plain
+        # method is the only target.
+        self._prepare_and_attn_fn = self._prepare_and_attn
+
         self.aux_stream_list = aux_stream_list
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
