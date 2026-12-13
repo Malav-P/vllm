@@ -649,3 +649,49 @@ wiring level:
   indexer-q kernels all decode fp8 from uint8/bf16 (SM80-safe); the
   ernie-local vha_inv_rope_fp8_quant is a plain @triton.jit not in the
   warmup registry. Both 40g jobs resubmitted post-fix.
+
+### Stage 1 incident log, cont. (12-13, waves 11-12)
+
+- **glm53 40g 5702482 leg U**: JIT warmup now passes (59 keys); next
+  failure during run_kv_cache_sizing_warmup -> run_mixed_prefill_decode
+  _warmup — deep_gemm `fp8_fp4_mqa_logits` hits "Unsupported
+  architecture" (csrc/apis/attention.hpp:147) on SM80. Root cause:
+  upstream relocated the glm5next kpool indexer to
+  vllm/models/glm5next/nvidia/sparse_indexer.py and dropped trunk's
+  ROCm/deep_gemm/Triton 3-way arch dispatch (deep_gemm called
+  unconditionally). Fixed in 9baffabddc by restoring the fallback:
+  prefill uses fp8_mqa_logits_triton (full [M,N] logits — explicit
+  row_starts through forward_prefill and _merge_dcp_topk_global, vs
+  compressed deep_gemm logits with row_starts=None); decode uses
+  fp8_paged_mqa_logits_triton with the active-batch max seq len and a
+  5D->4D kv_cache squeeze, feeding the same get_indexer_topk
+  dispatcher downstream. Pattern taken from the DSA layer's own
+  kept-in-merge fallback in sparse_attn_indexer.py. Leg C full battery
+  COHERENT (byte-identical to 5702316).
+- **ernie 40g 5702483 leg U**: wave-10 gate confirmed (compile keys
+  40->38) but a second kernel still died with fp8e4nv at make_ir.
+  Culprit hunt: tqdm postfix misattributes under the parallel compile
+  pool, so identified structurally + empirically. TritonWarmupTensor
+  sweep of every warmup-registered kernel on ernie's import path left
+  exactly one fp8-typed warmup tensor: PackSeqTritonKernel, registered
+  by the DSA layer __init__ (sparse_attn_indexer.py:1480,
+  pack_dtype=current_platform.fp8_dtype()). Proved via AOT compile for
+  GPUTarget("cuda", 80, 32): fp8e4nv *pointer args* fail to compile
+  below sm89 regardless of arithmetic (triton/language/core.py to_ir
+  checks supported_fp8_dtypes on signature binding) — so this also
+  breaks the RUNTIME fp8 pack on needs_padded_path (non-uniform decode:
+  spec decode / ragged mixed batches), latent on trunk A100 configs
+  without MTP. glm53 passes because the glm5next kpool file registers
+  no PackSeq. fused_indexer_q was cleared (launcher views its fp8
+  warmup tensor as uint8; TritonWarmupTensor supports .view). Fixed in
+  3ddb625b63: the PackSeq launcher moves fp8 tensors through their
+  uint8 view (same idiom as mqa_logits_triton / fused_indexer_q) and
+  pads with the satfinite e4m3fn byte of the pad value
+  (byte-identical to the fp8-typed kernel on sm89+: -inf -> -448 =
+  0xFF, 0 -> 0x00); `out_ptr` is now explicit in the LaunchSpec so the
+  uint8 view isn't overwritten by the launch binding plan. Validated by
+  sm80 AOT compile of the exact kernel body (old variant fails, new
+  passes) and launcher-spec checks on warmup + runtime tensor paths.
+  This also fixes glm5next/kpool + dsv41 fp8 packs tree-wide. Leg C
+  battery complete and stable (all needle HITs, timing-only jitter vs
+  5702317). Both 40g jobs resubmitted post-fix.
