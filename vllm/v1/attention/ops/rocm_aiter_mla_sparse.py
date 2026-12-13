@@ -4688,26 +4688,50 @@ def _rocm_sparse_attn_decode_ragged_triton(
                 NUM_STAGES=1,
                 num_warps=4,
             )
+            fuse_inv_rope = inv_rope_positions is not None
+            if fuse_inv_rope:
+                assert inv_rope_cos_sin_cache is not None
+                assert inv_rope_cos_sin_cache.shape[-1] == rope_head_dim, (
+                    "fused inverse RoPE expects cos_sin_cache laid out as "
+                    f"[P, {rope_head_dim}] = cos | sin, got "
+                    f"{tuple(inv_rope_cos_sin_cache.shape)}"
+                )
+                assert nope_head_dim % 2 == 0 and rope_head_dim % 2 == 0, (
+                    "fused inverse RoPE pairs adjacent lanes, so both head dims "
+                    f"must be even, got nope={nope_head_dim} rope={rope_head_dim}"
+                )
             _sparse_attn_decode_reduce_kernel[(num_queries, num_heads)](
                 part_m,
                 part_l,
                 part_acc,
                 attn_sink,
                 out,
+                inv_rope_positions,
+                inv_rope_cos_sin_cache,
+                out_scale,
                 out.stride(0),
                 out.stride(1),
+                out_scale.stride(0) if out_scale is not None else 0,
+                head_dim // 32,
                 part_m.stride(0),
                 part_m.stride(1),
                 part_acc.stride(0),
                 part_acc.stride(1),
                 part_acc.stride(2),
+                inv_rope_cos_sin_cache.stride(0)
+                if inv_rope_cos_sin_cache is not None
+                else 0,
                 num_heads,
                 HAS_ATTN_SINK=has_attn_sink,
-                ADAPTIVE_SPLITS=False,
+                ADAPTIVE_SPLITS=adaptive_splits,
                 COMB_DIM=comb_dim,
                 BLOCK_H=1,
                 NUM_SPLITS=num_splits,
                 SPLITS_PAD=triton.next_power_of_2(num_splits),
+                FUSE_INV_ROPE=fuse_inv_rope,
+                NOPE=nope_head_dim,
+                HALF=rope_head_dim // 2,
+                QUANT_OUT=out_scale is not None,
                 num_warps=4,
             )
             return out
