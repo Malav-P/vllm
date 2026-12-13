@@ -725,3 +725,21 @@ wiring level:
   5702548 with the wave-11 kpool fix and served the battery with MTP3
   spec decode live (mean acceptance ~2.48). Ernie 40g needs one more
   resubmit; leg C stable.
+
+## Stage 1 incident log, cont. (12-13, wave 14)
+
+- **ernie 40g 5702565 leg U**: wave-13 confirmed good (ROCm ragged
+  builder engaged) but boot died one phase later still in warmup:
+  `KeyError: 'c1a'` at sparse_swa.py build() -> tile_sched
+  [_LAYER_TYPE_C1A]. Root cause: trunk's ROCm
+  build_tile_scheduler override returns a 3-key dict (swaonly, c4a,
+  c128a — the only layer types that existed when it was written);
+  upstream added c1a/c2a and its base build() now reads all five.
+  Upstream's own ROCm builder has NO override (the base short-circuits
+  is_rocm() in its platform guard), so only the Ampere path through
+  the trunk override hit the missing key. Fixed in 83937bf83d: extend
+  the stub to all five keys (None values; the override exists to skip
+  FlashMLA planning for the ragged Triton decode, which never calls
+  FlashMLA — deleting it would make Ampere plan FlashMLA metadata on
+  SM80 where flashmla isn't available). dsv41 audited: no override,
+  no latent bug.
