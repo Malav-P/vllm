@@ -434,6 +434,12 @@ class Ernie5_5Compressor(DeepseekCompressor):
 class Ernie5_5HCAAttentionMixin:
     """Adds the ERNIE 5 gate and VHA to an HCA attention class."""
 
+    # Whether the attention class's forward_mqa already inverse-RoPE'd its
+    # output rows (upstream moved the rotation from the o_proj into the
+    # attention kernels / their settle pass). The bf16 o_proj below must not
+    # rotate twice.
+    _attn_output_unrotated: ClassVar[bool] = False
+
     def __init__(self, vllm_config: VllmConfig, prefix: str, **kwargs) -> None:
         _check_attn_tp(vllm_config.model_config.hf_config)
         super().__init__(vllm_config, prefix, **kwargs)  # type: ignore[call-arg]
@@ -562,6 +568,7 @@ class Ernie5_5HCAAttentionMixin:
                 self.n_local_groups,
                 self.o_lora_rank,
                 self.wo_a,
+                inverse_rope=not self._attn_output_unrotated,
             )
             return self._gated_wo_b(gate)(z.flatten(1))
         return deep_gemm_fp8_o_proj(
@@ -601,6 +608,11 @@ class Ernie5_5HCAAmpereAttention(
     # The ROCm/Ampere Triton kernels read plain bf16 KV rows; the base
     # ClassVar True would assert fp8 for the fp8_ds_mla layout (SM90+).
     use_fp8_ds_mla_layout: ClassVar[bool] = False
+
+    # The inherited ROCm forward_mqa settles the inverse RoPE on its output
+    # rows (split-K decode reduce + rocm_inverse_rope_rows_ for prefill), so
+    # the mixin's bf16 o_proj must not rotate them again.
+    _attn_output_unrotated: ClassVar[bool] = True
 
 
 def select_ernie5_5_hca_cls(kv_cache_dtype: str) -> type[DeepseekV4Attention]:
