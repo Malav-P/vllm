@@ -524,3 +524,38 @@ job cycle per seam):
   read the tree live — all three now clear the import/config stage
   without resubmission. Verify leg U gets past model load when they
   start.
+
+### HF cache incident (12-13 ~01:15, resolved) — NOT a wipe
+
+Ernie 40g rerun 5702298 failed BOTH legs at tokenizer init
+("Couldn't instantiate the backend tokenizer"). Initially looked like
+the prod HF cache snapshot had been gutted: snapshots/32b76b6 held
+only config.json. Forensics (replay on a mock cache + hub 2.4 source)
+showed what actually happened:
+
+- The 12-07 migration cached revision ace1100 (full: 140 files, trees
+  manifest) with refs/main -> ace1100. Upstream later moved main to a
+  NEW commit 32b76b6 (config.json etag unchanged, +.eval_results/
+  metadata only — verified via the tree API: zero content-differing
+  files across all 142 cached files incl. all 128 safetensors).
+- The 00:27 config-registry verification (AutoConfig.from_pretrained
+  with the model ID, HF_HOME on the prod cache, HF_HUB_OFFLINE unset —
+  huggingface.co IS reachable from the login node) resolved main
+  online, rewrote refs/main ace1100 -> 32b76b6, and cached only
+  config.json for the new commit. No deletion ever occurred.
+- Serves (HF_HUB_OFFLINE=True -> vllm replaces model id by snapshot
+  path via refs/main) then resolved the new, 1-file snapshot and died
+  at tokenizer. Job 5702238 (23:58) had resolved ace1100 and worked —
+  the flip happened between the two.
+
+Fix: copied all 140 links from snapshots/ace1100 into snapshots/
+32b76b6 (same relative blob targets; content verified identical
+above) + added trees/32b76b6.json manifest copy. Offline check: no
+broken links. ernie 40g resubmitted as 5702305.
+
+**Rule going forward: any python probing against the production
+HF_HOME MUST set HF_HUB_OFFLINE=1 (or pass the local snapshot path).
+An online call silently repoints refs/main to the newest upstream
+commit and future serves resolve a snapshot that only has whatever
+that call fetched.** (5702238 log vs 5702298 log is the smoking gun:
+same args, different snapshot.)
