@@ -10,7 +10,7 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheSpec, is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -207,8 +207,13 @@ class TritonMLASparseBackend(AttentionBackend):
         return "TRITON_MLA_SPARSE"
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
-        # The DSA indexer backend requires block size 64 on CUDA and shares
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # Upstream's base class forwards the layer's kv_cache_spec here
+        # (get_supported_kernel_block_sizes_for_layers); this backend's
+        # supported sizes don't depend on it. The DSA indexer backend requires
+        # block size 64 on CUDA and shares
         # the KV cache group with this backend; the base-class MultipleOf(1)
         # default lets auto-selection settle on 16, which then fails
         # select_common_block_size ("No common block size for 16").
