@@ -559,3 +559,29 @@ An online call silently repoints refs/main to the newest upstream
 commit and future serves resolve a snapshot that only has whatever
 that call fetched.** (5702238 log vs 5702298 log is the smoking gun:
 same args, different snapshot.)
+
+### Stage 1 incident log, cont. (12-13, wave 6)
+
+- **glm53 40g 5702299 leg U**: TypeError at worker init —
+  TritonMLASparseBackend.get_supported_kernel_block_sizes() takes 0
+  positional arguments but 1 was given. Upstream's base
+  get_supported_kernel_block_sizes_for_layers forwards the layer's
+  kv_cache_spec; trunk-era 0-arg signature. Fixed in 38af6facdf
+  (accept and ignore, matching flashmla_sparse). Swept all other
+  backends — only triton_mla_sparse was stale.
+- **ernie 40g 5702305 leg U**: ValueError "DeepseekV4 fp8_ds_mla
+  layout only supports fp8 kv-cache, got bfloat16" at model build —
+  trunk leg C serves the same config fine. Root cause: upstream's
+  DeepseekV4ROCMAiterMLAAttention overrides _uses_fp8_ds_mla_layout()
+  to decide by cache_dtype (everything but plain fp8_e4m3 = fp8_ds_mla
+  on aiter); the trunk-only Ampere graft extends that ROCm class, so
+  the override shadowed the use_fp8_ds_mla_layout=False ClassVar that
+  Ernie5_5HCAAmpereAttention sets for bf16 KV. Fixed in a9cd4a1507:
+  DeepseekV4AmpereMLAAttention overrides the hook to return the
+  ClassVar (plain DSV4 inherits True, ernie sets False — both exactly
+  trunk semantics). glm53 unaffected (glm5next uses
+  TritonMLASparseBackend directly, not the DSV4 Ampere class).
+- Both 40g jobs resubmitted: 5702307 glm53 (k5r1n2 free after 5702299
+  leg C completed its battery), 5702308 ernie (queues behind 5702305's
+  leg C baseline, which also live-validates the restored HF cache
+  snapshot — leg C booted from snapshots/32b76b6 successfully).
