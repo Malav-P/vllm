@@ -585,3 +585,26 @@ same args, different snapshot.)
   leg C completed its battery), 5702308 ernie (queues behind 5702305's
   leg C baseline, which also live-validates the restored HF cache
   snapshot — leg C booted from snapshots/32b76b6 successfully).
+
+### Stage 1 incident log, cont. (12-13, wave 7)
+
+Both legs now get deep into profile_run — the seams are kernel/forward
+wiring level:
+- **glm53 40g 5702307 leg U**: Triton CompilationError
+  NameError('H is not defined') in the KDA o_norm fused gated RMSNorm.
+  Root cause: the merge took upstream a686c8e1b7's make_block_ptr->
+  pointer body migration for fla/ops/kda.py (which introduced
+  (o_t // H) * g_stride_n gate indexing) but kept trunk's kernel
+  signature + wrappers (no H/g_stride_n params; g flattened 2D).
+  Fixed in 0e75dd66db: ported upstream's plumbing verbatim (kernel0
+  constexprs, layer_norm_gated_fwd kwargs, rms_norm_gated derives
+  H from g.shape[-2] and passes g.stride(0); kernel1 stays plain).
+  glm5next/common/kda.py already reshapes g2 3D for this contract.
+- **ernie 40g 5702308 leg U**: AttributeError
+  '_prepare_and_attn_fn' on Ernie5_5HCAAmpereAttention in profile_run —
+  ernie's HCA forward dispatches through the alias; trunk wires it in
+  DeepseekV4Attention.__init__ (with an MRV1 eager fallback), the merge
+  dropped the wiring. Fixed in e7466af0cf (plain alias; v2-only tree).
+- Both 40g jobs resubmitted post-fix. glm53 5702307 leg C ran its full
+  battery clean (unified_ab_report verdict on results dir: no red flags
+  vs the 5702235/5702183 baselines).
