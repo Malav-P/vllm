@@ -10,7 +10,7 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
-from vllm.v1.kv_cache_interface import KVCacheSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -18,6 +18,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
+    align_blocks_to_rows,
     flat_kv_row_view,
     triton_filter_and_convert_dcp_index,
 )
@@ -205,6 +206,17 @@ class TritonMLASparseBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "TRITON_MLA_SPARSE"
+
+    @classmethod
+    def customize_spec(cls, spec: KVCacheSpec) -> KVCacheSpec:
+        # The decode kernels read the cache through flat_kv_row_view, which
+        # needs every block to start a whole state-content row away — same
+        # constraint every other sparse MLA backend declares via
+        # align_blocks_to_rows. Without it the allocator may pad blocks so
+        # stride(0) % head_size != 0 and flat_kv_row_view's assert fires.
+        if not isinstance(spec, AttentionSpec):
+            return spec
+        return align_blocks_to_rows(spec)
 
     @staticmethod
     def get_supported_kernel_block_sizes(
