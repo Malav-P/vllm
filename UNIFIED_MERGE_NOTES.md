@@ -992,3 +992,51 @@ wiring level:
   pending round 6 after the wave-19 warm fix. Leg-U KV is 441k tok /
   1.68x — half of leg C — worth investigating after the hang is fixed.
 - qwen4 gh200: DEFERRED to next pin bump (upstream #71659).
+
+## Wave 20: warm-fix specialization mismatch (12-13, 5703307)
+
+Round 6 STILL stalled on leg U's first real request — but this time with
+a smoking gun: `jit_monitor` warned "Triton kernel JIT compilation
+during inference: _post_update_kernel" at the exact first-inference
+timestamp, and py-spy again showed ranks 0–4 in
+`CompiledKernel._init_handles` (rank 5 unblocked; my stall watchdog
+SIGABRT'd rank 5 at +260 s, killing the engine before the ~300 s module
+load completed). Diagnosis: the wave-19 warm launched a Triton
+specialization serving never runs. Two cache-key mismatches vs the real
+`postprocess_sampled` call:
+
+1. `draft_tokens_out`: postprocess_sampled passes
+   `self.req_states.draft_tokens` UNCONDITIONALLY (a real tensor even
+   with no spec decode); the warm passed None. Triton keys pointer
+   params on None-vs-tensor.
+2. `num_rejected` alignment: serving builds num_sampled/num_rejected as
+   `combined.unbind(dim=0)` of one [2, num_reqs] int32 buffer, so
+   num_rejected's data_ptr sits at offset num_reqs*4 — its 16-byte
+   divisibility (in the Triton key) varies with batch size. The warm's
+   fresh torch.zeros was always aligned.
+
+Fix 6bd494640a: warm the serving construction verbatim — torch.empty
+combined + unbind at n=1 (num_rejected unaligned) and n=4 (aligned),
+draft_tokens_out = req_states.draft_tokens. num_sampled=0 keeps every
+store behind its guard; -1 idx rows filtered anyway. Round 7 validates.
+
+Lesson (generalizes wave 18's pruning asymmetry): warming a Triton
+kernel requires arg-for-arg fidelity — None-vs-tensor per pointer param,
+slice offsets (alignment class), and int arg divisibility are all part
+of the cache key. A warm that "runs the same kernel" can compile a
+variant the serving path never launches, and jit_monitor (warn mode) is
+the cheap detector: it fired within the first second of the first
+request.
+
+Round-6 side observations, carried forward:
+- Leg-U KV 441,152 tok vs leg C 968,768 is NOT a memory-budget delta:
+  both legs leave ~23 GiB for KV on rank 0 (weights+non-torch 61.4 vs
+  61.6 GiB). Leg U (0.32.0rc1) uses the new extensible KV cache sizing
+  ("Memory after warmup ... Torch may reserve up to 73.95 GiB" +
+  "Extended KV cache to 6893 blocks") and commits less up front.
+  Investigate whether it grows to parity under load; if it's a policy
+  change, capacity parity needs a config knob (--kv-cache-memory hint
+  is printed in the logs).
+- expandable_segments OOM-mapping warnings during weight load on every
+  rank (map 20 MiB, free 12 MiB) — benign (allocator retry) but noisy;
+  comes with expandable_segments on the 95 GiB GH200 with 0.9 util.
