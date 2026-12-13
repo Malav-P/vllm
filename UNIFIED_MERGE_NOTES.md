@@ -695,3 +695,33 @@ wiring level:
   This also fixes glm5next/kpool + dsv41 fp8 packs tree-wide. Leg C
   battery complete and stable (all needle HITs, timing-only jitter vs
   5702317). Both 40g jobs resubmitted post-fix.
+
+## Stage 1 incident log, cont. (12-13, wave 13)
+
+- **ernie 40g 5702549 leg U**: wave-12 confirmed good (PackSeq keys
+  compiled; JIT warmup 38 keys finished) but the boot died one phase
+  later, in deepseek_v4_sparse_mla_attention_warmup's mixed
+  prefill/decode step: `AttributeError: 'DeepseekSparseSWAMetadata'
+  object has no attribute 'decode_swa_ragged_indices'` at
+  rocm.py `_forward_decode`. Root cause: trunk's
+  DeepseekSparseSWABackend.get_builder_cls redirected CUDA SM8x
+  ("ROCm and CUDA SM8x share the ragged Triton decode kernels") to
+  DeepseekV4ROCMAiterSparseSWAMetadataBuilder; upstream restructured
+  the dispatch into XPU/ROCm/CPU platform branches and the merge took
+  upstream's body verbatim, dropping the SM8x condition. On A100 the
+  plain DeepseekSparseSWAMetadataBuilder then built the SWA-layer
+  metadata for Ernie's Ampere-grafted attention (which inherits
+  forward_mqa/_forward_decode from the ROCm class wholesale), and the
+  first decode step touched the ragged fields only the ROCm builder
+  adds. Note the group table in the boot log is misleading at a
+  glance: ernie's 37 `.attn` layers are TRITON_MLA_SPARSE_DSV4
+  (Ampere backend, correct builder via inheritance) — the failing
+  group is the DEEPSEEK_SPARSE_SWA group behind the DSV4 attention's
+  swa_cache_layer, whose backend name never prints in the summary.
+  Fixed in 2ea60dabb9: trunk's condition restored inside upstream's
+  dispatch (is_cuda() and no capability 90 -> ROCm ragged builder;
+  SM90+ keeps the plain builder). glm53 unaffected (GDN_ATTN +
+  TRITON_MLA_SPARSE + KPOOL groups only) — its leg U booted fully on
+  5702548 with the wave-11 kpool fix and served the battery with MTP3
+  spec decode live (mean acceptance ~2.48). Ernie 40g needs one more
+  resubmit; leg C stable.
