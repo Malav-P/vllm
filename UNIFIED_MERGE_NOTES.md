@@ -1187,3 +1187,23 @@ AND prefill unknown); (c) port swapAB back into the vendored deep_gemm
 decision 12-13. Prefill unaffected by this finding (1d2d is a
 skinny-M decode issue; the x86 prefill regression is the un-ported
 hctriton overlay, separate).
+
+## Wave 24: VLLM_USE_DEEP_GEMM=0 cheap A/B — NO-GO (12-13, job 5703644)
+
+The wave-23 follow-up A/B (harness variant gh200-unified-ab-nodg.pbs;
+leg U boots with VLLM_USE_DEEP_GEMM=0, dense fp8 projections fall back
+from deep_gemm 1d2d to cutlass scaled_mm; MoE flag untouched). Results
+in bench/results/20261213-gh200-ab-nodg/:
+- Decode: U-nodg 47.17 vs C 48.60 t/s = −2.9% (round-9 U-dg was
+  46.92 vs 48.18 = −2.6%). The gap does NOT recover — the cutlass
+  fallback costs about what 1d2d costs. The regression is only
+  recoverable via the deep_gemm library itself (pin bump restoring a
+  faster SM90 skinny-M fp8 path, or porting swapAB back).
+- KV capacity: 943,040 tok / 3.60x — unchanged (LEGU_NO_GMU carried).
+- Coherence: same divergence class as wave 22 (short/code DIFF, long
+  prompts token-identical) but slightly wider prompt-side drift
+  (code max|dlp| 1.64 vs 1.21; sw_cross/chunk_cross prompt drift
+  0.54/0.39 vs 0.012/0.017 — the fallback changes quant layouts).
+- Verdict: do NOT use VLLM_USE_DEEP_GEMM=0 on the glm53 GH200 slot.
+  Stage 4 rides the wave-22 config (deep_gemm on, no explicit
+  gpu-memory-utilization) with the −2.6% decode delta documented.
