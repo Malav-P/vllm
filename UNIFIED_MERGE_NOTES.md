@@ -1270,3 +1270,42 @@ Results in `compute/glm53/bench/results/20261213-gh200-mtp/`:
 - KV cost severe: −43% (draft pre-allocation).
 - Not productionized; `glm53-w4a8-mtp2.toml` kept as the validated
   profile if a saturation-routed slot is wanted later.
+
+## Wave 27 (2026-12-14): overlay-hctriton ported in-tree — stage-4 prefill blocker CLEARED
+
+Commit `026851035d` ("mhc: port the SM80 split-k Triton hc_prenorm GEMM
+in-tree"): the glm53-flash production A100 overlay (never committed to
+any branch, source of unified's −9% prefill / −9% rag deficits vs the
+overlay-equipped SIF) is now first-class code in the unified tree.
+
+- `kernels/mhc/tilelang.py`: verbatim `_hc_prenorm_triton_splitk`
+  kernel (tf32x3 tl.dot, split-k partials) + `_hc_prenorm_triton_splits`
+  heuristic (S=32 if T<4096 else 16; only T>=32, n_out<=32,
+  hc_hidden_size % (S*64)==0; else 1) + cc>=8 gate, dispatched inside
+  `_hc_prenorm_gemm_outputs` for the non-deep_gemm multi-stream path —
+  the single graft point since glm5next routes only non-delayed ops.
+- `kernels/mhc/tilelang_kernels.py`: `MhcPreBigFuseTileLangKernel.
+  get_warmup_keys` gained `extra_n_splits` (WarmupChoices) so the
+  epilogue compiles n_splits=16/32 keys at registration (mirrors
+  upstream dsv41 `ampere_projection_splits`); glm5next warmup
+  registration passes `hc_prenorm_triton_split_choices()` on SM80.
+- Kernel gate (job 5703751, `compute/glm53-flash/bench/results/
+  20261213-hctriton-port/probe.log`): gemm/sqrsum rel-err <=1.1e-06/
+  1.8e-07 at T in {32,256,2048,4096,8192}; full mhc_pre post/comb
+  <=5.4e-07, layer bf16 2-ULP class (1.56e-02); Triton-vs-TileLang
+  1.78-1.81x on the full op at prefill sizes. TileLang fallback leg
+  (upstream HcPrenormGemmTileLangKernel asserts) clean at all sizes.
+- Full A/B (job 5703791, `compute/glm53-flash/bench/results/
+  20261212-unified-40g/5703791`, unified @ 026851035d vs production
+  SIF + overlay bind): prefill16k c16 U-vs-C 0% (was −9.4%), rag c64
+  +0.6% (was −8.8%); decode unchanged (U's pre-existing +17-35% lead
+  over the LMcache-laden leg C, same as 5702548); coherence 13/13
+  both legs; zero errors.
+- Synced per-file to unified-arm (no rsync --delete; .so files).
+
+VERDICT: stage-4 A100 gate PASS. The unified tree now matches the
+overlay-equipped production image on every bench axis; the SM80
+prefill/rag regressions are closed by in-tree code. Next stage-4
+steps: arm64 release image (blocked on k6-li2 SSH), rebuild SIFs,
+flip slots (drop static-PP binds + explicit gpu-memory-utilization),
+retire glm53-pp / park all-models-a100.
