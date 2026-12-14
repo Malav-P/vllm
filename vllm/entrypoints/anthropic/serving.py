@@ -665,12 +665,12 @@ class AnthropicServingMessages(OpenAIServingChat):
         """Convert user tool_result with text and image support."""
         tool_text = ""
         tool_image_urls: list[str] = []
-        tool_reference: list[dict[str, Any]] = []
 
         if isinstance(block.content, str):
             tool_text = block.content
         elif isinstance(block.content, list):
             text_parts: list[str] = []
+            reference_parts: list[str] = []
             for item in block.content:
                 if not isinstance(item, dict):
                     continue
@@ -683,25 +683,22 @@ class AnthropicServingMessages(OpenAIServingChat):
                     if url:
                         tool_image_urls.append(url)
                 elif item_type == "tool_reference":
+                    # Rendered as text: generic HF chat templates reject
+                    # non text/image content items, and a second tool
+                    # message with the same tool_call_id misaligns
+                    # parallel tool call results (qwen38 tool_reference
+                    # 500, upstream #52489; our bind-fix lineage
+                    # qwen38/debug/tool-reference-500/).
                     ref_name = item.get("tool_name") or item.get("name")
                     if ref_name:
-                        tool_reference.append(
-                            {"type": "tool_reference", "name": ref_name}
-                        )
-            tool_text = "\n".join(text_parts)
+                        reference_parts.append(f"Tool loaded: {ref_name}")
+            tool_text = "\n".join(reference_parts + text_parts)
 
-        tool_content: str | list[dict[str, Any]] = tool_text or ""
-        if tool_reference:
-            # One tool message per tool_result. Chat templates that expand
-            # tool references check the first content part.
-            tool_content = tool_reference
-            if tool_text:
-                tool_content.append({"type": "text", "text": tool_text})
         openai_messages.append(
             {
                 "role": "tool",
                 "tool_call_id": block.tool_use_id or "",
-                "content": tool_content,
+                "content": tool_text or "",
             }
         )
 
