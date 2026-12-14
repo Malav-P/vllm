@@ -1230,3 +1230,38 @@ is sum-bound, so t/s should NOT move — conc-32 phase added
 (bench/conc_speed.py) to validate that prediction and future topology
 A/Bs. Harness: pbs/gh200-unified-ab-lp.pbs + backends/
 glm53-w4a8-lp.toml.
+
+## Wave 24: VLLM_PP_LAYER_PARTITION=14,13,13,13,13,12 — ADOPT (12-13, 5703647)
+
+User-proposed rebalance, tested on BOTH legs (deployment-level change,
+not a branch change): one layer off rank 5 (head rank, KV-binding) onto
+rank 0 (holds the 3-layer dense prefix, ~14 GiB slack; contiguity forces
+rank 0 to absorb it). Results vs round 9, per pre-registered predictions:
+
+- KV tokens: U 943,040 → 1,054,912 (+11.9%, 4.02x @262k) — PREDICTED
+  (+10-12%, binding rank 5 → 1-4) ✓. C 968,768 → 1,177,024 (+21.5%,
+  4.49x) — trunk's estimate-based sizing had more mid-rank slack than
+  the extensible measured path, so leg C gains more.
+- Conc-1 decode: U 46.90 vs 46.92, C 48.64 vs 48.18 — UNCHANGED,
+  PREDICTED ✓. Serial PP is sum-bound (autoregressive feedback makes
+  step N+1 wait on rank 5's exit at any concurrency); the proposal's
+  +5-6% conc-32 mechanism (max-bound model) does not apply to this
+  pipeline. Layer rebalance is KV-only.
+- Conc-32 aggregate (new phase, bench/conc_speed.py): U 364 vs C 328
+  tok/s (+11% U). First conc-32 datapoint for this shape; the U-vs-C
+  gap at saturation is NEW information (candidates: extensible cache
+  lazy commit/layout, 0.32 batch scheduler). Needs a same-partition
+  repeat before leaning on it.
+- Correctness: probes clean both legs; C-vs-U drift the SAME accepted
+  deterministic class as round 9 (short/code near-ties, long prompts
+  token-identical at ≤0.009 — slightly LOWER than round 9's ≤0.017).
+- Boundary at 14 lands on a full indexer (layer 14 has one): rank 0
+  table shows layers [0-13] MLA + indexers [0-2,6,10] — share-group
+  straddle harmless, as with the old boundary at 13.
+
+VERDICT: adopt for production glm53-w4a8 (both trunk today and unified
+at cutover) — +12-22% KV capacity at 262k context for zero cost and no
+t/s change. Config: add VLLM_PP_LAYER_PARTITION=14,13,13,13,13,12 to
+the slot's [container].env (glm53-w4a8-lp.toml is the staged variant;
+fold into glm53-w4a8.toml at next serve restart). Harness retained:
+pbs/gh200-unified-ab-lp.pbs.
