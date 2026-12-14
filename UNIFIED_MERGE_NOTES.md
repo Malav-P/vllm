@@ -1141,3 +1141,49 @@ gate plumbing), 4e0be8bdb9 (align_blocks_to_rows), dac500cf90
 3e3a8a9470 (static-PP irecv row count), 6bd494640a (post_update
 warm fidelity), 485656007d (leg-U harness KV parity) — all
 GPU-validated on GH200 PP=6.
+
+## Wave 23: glm53 GH200 decode −2.6% — profiler attribution (12-13, job 5703492)
+
+Torch-profiler A/B (eager + torch profiler both legs, 128-token greedy
+decode window, traces in compute/glm53/profiles/20261213-gh200-prof/).
+Per-rank ex-NCCL GPU compute per decode step: U 3.54–4.29 ms vs C
+3.27–3.99; every rank +0.18..+0.31, critical rank 5 (LM head) +0.31.
+Step time in serial PP is set by the slowest rank, so this accounts for
+roughly the observed 0.56 ms/step graph-mode gap (46.92 vs 48.18 t/s).
+
+Kernel-level (renamed kernels = same GEMM across versions):
+- **Primary (root cause)**: the five dense fp8 projection GEMMs
+  (6144x16384, 16384x2048, 4096x6144, 2624x6144, 6144x2048; 78 layer
+  calls x 128 steps) run 10–35% slower per call in leg U:
+  U = deep_gemm::sm90_fp8_gemm_1d2d_impl (newer deep_gemm vendored in
+  the ab18334a4 nightly wheel) vs C = deep_gemm::fp8_gemm_kernel_swapAB
+  (older deep_gemm in the v0.31 SIF). The swapAB kernel NO LONGER
+  EXISTS in the new deep_gemm .so (SM90 has only 1d2d + 1d1d) —
+  removed upstream, not mis-selected. Net +0.80 ms/step summed over
+  ranks.
+- **Secondary, coupled**: activation-quant kernel swap — U runs vllm's
+  per_token_group_quant_8bit_register (2.5 µs/call, n=52,608; the
+  layout the 1d2d GEMM consumes) where C runs tensorrt_llm
+  fp8_blockscale_gemm::scale_1x128 (1.5 µs/call) → +0.40 ms/step
+  summed; dynamic_per_token_scaled_fp8_quant +0.22 more.
+- Parity: MLA sparse decode kernels (renamed legacy::sm90 vs sm90,
+  within 1%), flash_fwd_mla_combine, cutlass MoE group GEMM (~1%),
+  nvjet, norms. U better on get_mla_metadata (C calls it 12x more).
+- Eager-mode inversion explained: U's window was 14 s vs C's 23 s —
+  v0.31 eager CPU launch overhead is far higher and dominates eager
+  steps; CUDA graphs hide it in production, exposing only the GPU
+  compute delta. The regression is GPU-real, not CPU.
+- Residual ~0.2 ms/step of the 0.56 unattributed (likely 0.32
+  CPU-side per-step scheduler overhead; not measurable in this eager
+  profile).
+
+Options (not yet chosen): (a) next pin bump may fix for free — the
+1d2d kernel is under active upstream development, same timing as the
+qwen4 #71659 deferral; (b) cheap A/B: VLLM_USE_DEEP_GEMM=0 on this
+slot (dense fp8 falls back to cutlass scaled_mm; effects on decode
+AND prefill unknown); (c) port swapAB back into the vendored deep_gemm
+(heavy: CUDA + aarch64 rebuild); (d) MTP1/MTP3 on the GH200 slot
+(checkpoint ships num_nextn_predict_layers=1) — parked per user
+decision 12-13. Prefill unaffected by this finding (1d2d is a
+skinny-M decode issue; the x86 prefill regression is the un-ported
+hctriton overlay, separate).
