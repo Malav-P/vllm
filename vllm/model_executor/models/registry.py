@@ -664,6 +664,12 @@ _MULTIMODAL_MODELS = {
         "vllm.models.qwen4_exp",
         "Qwen4ExpForConditionalGeneration",
     ),
+    # Public Qwen4 MoE checkpoints (model_type "qwen4_moe") are
+    # Qwen4Exp; alias per upstream #71659.
+    "Qwen4MoeForConditionalGeneration": (
+        "vllm.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+    ),
     "RForConditionalGeneration": ("rvl", "RForConditionalGeneration"),
     "SkyworkR1VChatModel": ("skyworkr1v", "SkyworkR1VChatModel"),
     "SmolVLMForConditionalGeneration": ("smolvlm", "SmolVLMForConditionalGeneration"),

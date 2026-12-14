@@ -477,6 +477,20 @@ class HFConfigParser(ConfigParserBase):
             config_dict.pop("adaptor_input_dim", None)
             kwargs.setdefault("name_or_path", str(model))
             config = MossTranscribeDiarizeConfig.from_dict(config_dict, **kwargs)
+        elif model_type == "qwen4_moe":
+            from transformers import Qwen4ExpConfig
+
+            # Adapter until Transformers supports qwen4_moe configs
+            # (upstream #71659): public Qwen4 MoE checkpoints are
+            # Qwen4Exp under a new model_type name.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
         elif model_type in _ARCHITECTURE_TO_MODEL_TYPE.values():
             from transformers import CONFIG_MAPPING
 
