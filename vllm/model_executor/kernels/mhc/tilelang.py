@@ -1,8 +1,92 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+
 import torch
+import triton
+import triton.language as tl
 
 from vllm.utils.torch_utils import direct_register_custom_op
+
+# SM80 split-k Triton hc_prenorm GEMM, ported from the kronos glm53-flash
+# image overlay (in production on A100 since 2026-11-30). For >= 32 tokens it
+# replaces the TileLang prenorm GEMM on the non-DeepGEMM path: the bf16 rows
+# are projected onto the fp32 mixes in tf32x3, written as split-k partials
+# the mHC epilogue already sums, with the row sums of squares alongside.
+# Fixed configs from A100 autotuning (no autotune at serve time, so launches
+# are CUDA-graph safe). A100 microbench at the glm53-flash shape:
+# 2048 tokens 459 -> 130 us, 8192 tokens 1772 -> 470 us; GEMM rel-err 2e-7,
+# sqrsum rel-err 5e-8.
+
+
+@triton.jit
+def _hc_prenorm_triton_splitk(
+    x_ptr, f_ptr, out_ptr, sq_ptr, T, N,
+    stride_xt, stride_fo, stride_os, stride_ot,
+    stride_ss, K_SPLIT: tl.constexpr,
+    BLOCK_T: tl.constexpr, BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_k = pid_s * K_SPLIT + tl.arange(0, BLOCK_K)
+    t_mask = offs_t < T
+    n_mask = offs_n < N
+    acc = tl.zeros((BLOCK_T, BLOCK_N), dtype=tl.float32)
+    sq = tl.zeros((BLOCK_T,), dtype=tl.float32)
+    x_ptrs = x_ptr + offs_t[:, None] * stride_xt + offs_k[None, :]
+    f_ptrs = f_ptr + offs_n[None, :] * stride_fo + offs_k[:, None]
+    for _ in range(0, K_SPLIT, BLOCK_K):
+        xf = tl.load(x_ptrs, mask=t_mask[:, None], other=0.0).to(tl.float32)
+        fv = tl.load(f_ptrs, mask=n_mask[None, :], other=0.0)
+        sq += tl.sum(xf * xf, axis=1)
+        acc = tl.dot(xf, fv, acc, input_precision="tf32x3")
+        x_ptrs += BLOCK_K
+        f_ptrs += BLOCK_K
+    o_ptrs = out_ptr + pid_s * stride_os + offs_t[:, None] * stride_ot + offs_n[None, :]
+    tl.store(o_ptrs, acc, mask=t_mask[:, None] & n_mask[None, :])
+    tl.store(sq_ptr + pid_s * stride_ss + offs_t, sq, mask=t_mask)
+
+
+@functools.lru_cache(maxsize=1)
+def _hc_prenorm_triton_supported() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and torch.cuda.get_device_capability()[0] == 8
+
+
+def _hc_prenorm_triton_splits(num_tokens: int, hc_hidden_size: int, n_out: int) -> int:
+    """Split-k factor the Triton prenorm GEMM picks, or 1 to keep TileLang."""
+    if num_tokens < 32 or n_out > 32 or not _hc_prenorm_triton_supported():
+        return 1
+    s = 32 if num_tokens < 4096 else 16
+    return s if hc_hidden_size % (s * 64) == 0 else 1
+
+
+def hc_prenorm_triton_split_choices(
+    hc_hidden_size: int, n_out: int
+) -> tuple[int, ...]:
+    """Split factors the Triton prenorm GEMM can pick, for epilogue warmup."""
+    if n_out > 32 or not _hc_prenorm_triton_supported():
+        return ()
+    return tuple(s for s in (16, 32) if hc_hidden_size % (s * 64) == 0)
+
+
+def _hc_prenorm_triton(x: torch.Tensor, fn: torch.Tensor, out: torch.Tensor,
+                       sqrsum: torch.Tensor) -> None:
+    T, K = x.shape
+    N = fn.shape[0]
+    S = out.shape[0]
+    assert x.stride(1) == 1 and fn.stride(1) == 1
+    bt = 16 if T < 256 else 64
+    _hc_prenorm_triton_splitk[(triton.cdiv(T, bt), S)](
+        x, fn, out, sqrsum, T, N, x.stride(0), fn.stride(0), out.stride(0),
+        out.stride(1), sqrsum.stride(0), K_SPLIT=K // S, BLOCK_T=bt, BLOCK_K=64,
+        BLOCK_N=32, num_warps=4, num_stages=3)
 
 
 def _hc_prenorm_gemm_outputs(
@@ -24,7 +108,13 @@ def _hc_prenorm_gemm_outputs(
     # tilelang path is still taken there regardless of the flag.
     use_deep_gemm = is_deep_gemm_supported()
     num_tokens = x.shape[0]
-    n_splits = compute_mhc_num_splits(x.shape[1], num_tokens) if use_deep_gemm else 1
+    is_multi_stream = x.shape[1] == hc_mult * hidden_size
+    if use_deep_gemm:
+        n_splits = compute_mhc_num_splits(x.shape[1], num_tokens)
+    elif is_multi_stream:
+        n_splits = _hc_prenorm_triton_splits(num_tokens, x.shape[1], fn.shape[0])
+    else:
+        n_splits = 1
     out = torch.empty(
         n_splits,
         num_tokens,
@@ -40,13 +130,15 @@ def _hc_prenorm_gemm_outputs(
     )
     if use_deep_gemm:
         tf32_hc_prenorm_gemm(x, fn, out, sqrsum, n_splits)
-    elif x.shape[1] != hc_mult * hidden_size:
+    elif not is_multi_stream:
         # Broadcast entry: single-stream x projected by fn over hidden_size.
         # The tilelang prenorm kernel only handles the flattened multi-stream
         # input, so use a plain fp32 GEMM (first layer only).
         x_f32 = x.float()
         torch.matmul(x_f32, fn.t(), out=out[0])
         torch.sum(x_f32 * x_f32, dim=-1, out=sqrsum[0])
+    elif n_splits > 1:
+        _hc_prenorm_triton(x, fn, out, sqrsum)
     else:
         from vllm.model_executor.kernels.mhc.tilelang_kernels import (
             _HC_PRENORM_GEMM_TILELANG_KERNEL,

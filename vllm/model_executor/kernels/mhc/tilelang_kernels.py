@@ -10,7 +10,11 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, zip_inputs
+from vllm.model_executor.warmup.jit_warmup import (
+    WarmupChoices,
+    WarmupIntRange,
+    zip_inputs,
+)
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
     TileLangLaunchSpec,
     VllmTileLangJitKernel,
@@ -1429,6 +1433,7 @@ class MhcPreBigFuseTileLangKernel(
         broadcast_norm_eps: float | tuple[float, ...] | None = None,
         include_pre_gemm_splits: bool = False,
         include_broadcast_splits: bool = False,
+        extra_n_splits: tuple[int, ...] = (),
     ) -> list[CompileKey]:
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         if max_tokens <= 0:
@@ -1467,7 +1472,10 @@ class MhcPreBigFuseTileLangKernel(
                 max_tokens + 1,
                 advance=lambda value: 8 if value < 8 else cdiv(value, 64) * 64 + 1,
             ),
-            n_splits=1,
+            # extra_n_splits: split factors a non-deep_gemm prenorm GEMM
+            # (the SM80 Triton split-k) picks, which the epilogue reduces over
+            # and so must be compiled for.
+            n_splits=WarmupChoices(1, *extra_n_splits),
             hidden_size=hidden_size,
             hc_mult=hc_mult,
             use_norm_weight=use_norm_weight,

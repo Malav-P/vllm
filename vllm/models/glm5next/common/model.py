@@ -642,6 +642,17 @@ class Glm5NextDecoderLayer(nn.Module):
                 from vllm.utils.deep_gemm import is_deep_gemm_supported
 
                 include_pre_gemm_splits = is_deep_gemm_supported()
+                extra_n_splits = ()
+                if not include_pre_gemm_splits:
+                    from vllm.model_executor.kernels.mhc.tilelang import (
+                        hc_prenorm_triton_split_choices,
+                    )
+
+                    # The SM80 Triton split-k prenorm GEMM feeds the epilogue
+                    # its own split factors.
+                    extra_n_splits = hc_prenorm_triton_split_choices(
+                        self.n * self.hidden_size, self.n * (2 + self.n)
+                    )
                 _MHC_PRE_BIG_FUSE_TILELANG_KERNEL.register_warmup(
                     vllm_config,
                     hidden_size=self.hidden_size,
@@ -649,6 +660,7 @@ class Glm5NextDecoderLayer(nn.Module):
                     use_norm_weight=True,
                     include_pre_gemm_splits=include_pre_gemm_splits,
                     include_broadcast_splits=False,
+                    extra_n_splits=extra_n_splits,
                     rms_eps=self.rms_norm_eps,
                     hc_pre_eps=self.hc_eps,
                     hc_sinkhorn_eps=self.hc_eps,
