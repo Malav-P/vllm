@@ -1309,3 +1309,64 @@ prefill/rag regressions are closed by in-tree code. Next stage-4
 steps: arm64 release image (blocked on k6-li2 SSH), rebuild SIFs,
 flip slots (drop static-PP binds + explicit gpu-memory-utilization),
 retire glm53-pp / park all-models-a100.
+
+## Wave 28 (2026-12-14): qwen4 GH200 A/B — the last deferred slot, PASS with pin-bump debts
+
+The qwen4 deferral was overturned: its premises were stale by 12-14
+(leg C live as job 5703592 since 12-13, SIF built, toml active; the
+pin ab18334a4f already carries the full Qwen4Exp implementation).
+Upstream #71659's core delta for serving Qwen/Qwen4-35B-A3B-FP8 is a
+naming shim, backported python-only as unified 247d31c05f:
+
+- `transformers_utils/config.py`: qwen4_moe adapter rewriting
+  text/vision sub-config model_types to qwen4_exp_* and loading via
+  `Qwen4ExpConfig.from_dict`
+- `registry.py`: Qwen4MoeForConditionalGeneration ->
+  vllm.models.qwen4_exp.Qwen4ExpForConditionalGeneration alias
+
+Two seams found at boot (both worked around, both real pin-bump
+debts, neither a merge regression):
+
+1. Parser names (`--tool-call-parser/--reasoning-parser qwen4`) are
+   post-pin; skipped for leg U via LEGU_SKIP_PARSERS in the launcher
+   (inference repo e99a39b559). pp_probe is completions-only, so no
+   measured quantity is affected. Leg C keeps its parsers.
+2. nvfp4 main KV cache for QSA is a multi-commit post-pin evolution
+   (#71659 -> #70349 -> #72087 -> #73459, ops/qsa_nvfp4*.py) — heavy
+   to port. Leg U runs fp8 KV via LEGU_KV_DTYPE (inference repo
+   7efae8c670); checkpoint declares no kv_cache_scheme so both QSA
+   guards pass.
+
+A/B (job 5703872, K6n, results `compute/qwen4/bench/results/
+20261213-gh200-unified/`): both legs healthy, full battery, zero
+errors.
+
+- Tokens: 3/4 families SAME; short DIFF@10 (near-tie flip; C-vs-C
+  noise floor ALL SAME <=0.0023).
+- Prompt logprob drift: means 0.0027 (sw_cross) / 0.0010
+  (chunk_cross) — SMALLER than qwen38's accepted cross-version class
+  (~0.11); isolated max spikes <=0.55 (short positions + the
+  fp8-vs-nvfp4 KV-quant delta).
+- Decode speed: U 170.6 vs C 176.8 tok/s (-3.5%) — NOT
+  leg-comparable (fp8 vs nvfp4 KV bandwidth).
+- KV capacity: U 3.19M tok (3.04x @1M) vs C 8.07M (7.70x) — NOT
+  leg-comparable (4-bit vs 8-bit KV; expected 2.5x).
+
+VERDICT: qwen4 GH200 A/B PASS. The model code path (config load,
+layer build, prefill/decode, logprob parity at drift means well
+under the accepted class) is sound on the unified branch. Debts for
+the next pin bump (free with #71659+): qwen4 parser names, nvfp4
+QSA KV. STAGE-3 GH200 SET COMPLETE: glm53 PP=6, inkling2-mini,
+qwen38 both slots, qwen4 — every GH200-served model now has a
+unified-branch A/B.
+
+INCIDENT (same night): unified-arm's 12 aarch64 .so overlays were
+clobbered by an x86 `cp -p` at 00:11:56 (actor unknown; mtime
+preserved so it looked untouched — ctime exposed it; glm53 MTP legs
+at 00:04 still booted, so the window was ~30 min). Detected via
+5703867 leg-U ImportError on vllm._C_stable_libtorch. Fixed by
+re-extracting the 12 .so's from the aarch64 wheel
+(wheels-arm/vllm-0.34.0rc1.dev1125+gab18334a4-...aarch64.whl), all
+verified `file` aarch64. Guard: never copy .so's between the unified
+(x86) and unified-arm (aarch64) trees; on an ELF arch error check
+`file` + ctime, not mtime.
