@@ -1083,3 +1083,61 @@ the failure mode is a hang, not an error. When re-porting onto a new
 base, grep the base for changes to the send-side return path
 (`is not self.is_last_pp_rank` -> `return ... IntermediateTensors`)
 before trusting receive-side sizing comments.
+
+## Wave 22 / stage-3 glm53 PP=6 GH200 — VERDICT: PASS (12-13, round 9 = 5703448)
+
+Round 9 validated the KV-parity fix (485656007d: LEGU_NO_GMU=1 strips
+the explicit 0.9 utilization for leg U only — upstream 0.32's
+extensible KV sizing measures free memory AFTER warmup, so an explicit
+utilization < 1.0 caps the cache below what the measurement allows;
+the ~3.6 GiB unreturnable torch reservation from the heavier 0.32
+warmup counts as non-KV, halving rank 5's budget). Results:
+
+- KV capacity parity: U 943,040 tok / 3.60x @262k vs C 968,768 /
+  3.70x (−2.6%). Measured sizing gave rank 5 ~7.9 GiB as predicted.
+  Config consequence for stage-4: the glm53 GH200 slots must DROP the
+  explicit gpu-memory-utilization when moving to the unified base
+  (trunk's 0.92 default and the toml's 0.90 are both estimate-era
+  knobs; upstream logs its own guidance to leave it unset).
+- Decode: U 46.92 vs C 48.18 t/s median (−2.6%; round 8 was 47.00 vs
+  48.58, −3.3% — consistent). Leg C already carries static PP's +53%.
+- Full battery clean, zero watchdog events, both legs tore down.
+
+Greedy drift adjudication (corrects the round-8 note): the harness
+runs ONE C-vs-U compare (pass1) + C-vs-C noise — round 8's "pass1
+ALL SAME / pass2 diverged" was a misread of the block ordering (the
+per-prompt DIFF table prints above its own summary line). Both rounds
+8 and 9 show the SAME deterministic divergence, byte-identical stats:
+short DIFF@19, code DIFF@16 (absolute positions; flips at gen tok 14
+and 3), sw_cross/chunk_cross token-identical with prompt drift
+≤0.017 over 4,555 positions. U-vs-U and C-vs-C same-boot: ALL SAME.
+So it is a deterministic cross-version numerics delta, not MTP3
+boot nondeterminism:
+- code prompt (13 tok): isolated 1.05/1.21-nat spikes at prompt
+  positions 1 and 12; middle positions ~0.01–0.16. Isolated,
+  content-dependent spikes — NOT position-growing accumulation
+  (ernie's rejected wave-16 bug drifted at ALL prompt lengths and
+  grew with position; long prompts here are clean).
+- Both legs' diverging outputs are coherent and on-task ("capital of
+  France → Paris" then a free-continuation branch; two valid
+  fibonacci implementations). Same accepted class as x86 stage-1
+  glm53 (6/8 prompts diverged there — worse than 2/4 here) and
+  qwen38 gh200 (prefill drift max 16–19 nats, greedy identical).
+  Model serves temp 1.0 in prod; greedy near-ties are not a prod
+  contract.
+
+### Stage-3 final scorecard (GH200, K6n — goal complete)
+
+- glm53 PP=6 (glm53-w4a8): **PASS** (this wave).
+- inkling2-mini gh200: **PASS** (C-vs-U ALL SAME, worst |dlp| 0.0000).
+- qwen38 gh200 + gh200swift: **PASS** (both slots, 5703304/5703305).
+- qwen4 gh200: **DEFERRED** to next pin bump (upstream #71659; no
+  production leg C exists yet — slot is staged, not a regression).
+
+glm53 branch state at verdict: fixes 163c99bdf1 (fuse_shared_experts
+attr), 38af6facdf (triton_mla_sparse signature), 0e75dd66db (KDA
+gate plumbing), 4e0be8bdb9 (align_blocks_to_rows), dac500cf90
+(indexer varlen else), 9baffabddc (kpool SM80 fallback),
+3e3a8a9470 (static-PP irecv row count), 6bd494640a (post_update
+warm fidelity), 485656007d (leg-U harness KV parity) — all
+GPU-validated on GH200 PP=6.
