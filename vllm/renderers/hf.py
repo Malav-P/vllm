@@ -861,6 +861,26 @@ def _template_error_reason(exc: BaseException) -> str:
     return str(exc)
 
 
+def _has_code_chat_renderer(tokenizer: HfTokenizer) -> bool:
+    """Check if the tokenizer overrides ``apply_chat_template`` in code.
+
+    Some ``trust_remote_code`` tokenizers (e.g. Qwen4's ``Qwen4ChatEncoder``)
+    ship a code-based chat renderer instead of a jinja ``chat_template``,
+    so there is no template string to resolve or inspect.
+    """
+    for cls in type(tokenizer).__mro__:
+        if "apply_chat_template" not in cls.__dict__:
+            continue
+        module = cls.__module__
+        # transformers proper (tokenization_utils_base) is the jinja path;
+        # transformers_modules.* and other out-of-tree modules are
+        # checkpoint-side code renderers.
+        return module.startswith("transformers_modules") or not module.startswith(
+            "transformers"
+        )
+    return False
+
+
 @overload
 def safe_apply_chat_template(
     model_config: ModelConfig,
@@ -900,11 +920,34 @@ def safe_apply_chat_template(
         model_config=model_config,
     )
     if chat_template is None:
-        raise ChatTemplateResolutionError(
-            "As of transformers v4.44, default chat template is no longer "
-            "allowed, so you must provide a chat template if the tokenizer "
-            "does not define one."
-        )
+        if not _has_code_chat_renderer(tokenizer):
+            raise ChatTemplateResolutionError(
+                "As of transformers v4.44, default chat template is no longer "
+                "allowed, so you must provide a chat template if the tokenizer "
+                "does not define one."
+            )
+        # Code-based chat renderer (e.g. Qwen4's Qwen4ChatEncoder): pass the
+        # conversation straight to the tokenizer's own implementation,
+        # forwarding only kwargs its signature declares.
+        resolved_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in {"chat_template", "tokenize"}
+            and supports_kw(tokenizer.apply_chat_template, k, allow_var_kwargs=False)
+        }
+        try:
+            return tokenizer.apply_chat_template(
+                conversation=conversation,  # type: ignore[arg-type]
+                tools=tools,  # type: ignore[arg-type]
+                tokenize=tokenize,
+                **resolved_kwargs,
+            )
+        except Exception as e:
+            # Mirror the jinja-path error handling: surface renderer
+            # rejections (e.g. an unsupported reasoning_effort value) as a
+            # 400 with the renderer's own reason.
+            logger.warning("Chat template rejected the request: %s", e)
+            raise VLLMValidationError(_template_error_reason(e)) from e
     if any(
         msg["role"] == "developer" for msg in conversation
     ) and not _detect_developer_role_support(chat_template):
