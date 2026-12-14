@@ -1370,3 +1370,43 @@ re-extracting the 12 .so's from the aarch64 wheel
 verified `file` aarch64. Guard: never copy .so's between the unified
 (x86) and unified-arm (aarch64) trees; on an ELF arch error check
 `file` + ctime, not mtime.
+
+## Wave 29: uv-based leg-U venvs (12-14, 5704138)
+
+- Replaced the ad-hoc pip-built aarch64 leg-U interpreter with a
+  reproducible uv venv: `wheels-arm/venv-arm-uv`, built ON a K6n node
+  (PBS has the only aarch64 exec) by
+  `compute/glm53/pbs/gh200-uvvenv-arm.pbs` (job 5704138, rc=0).
+  - uv for the node: aarch64 uv 0.13.15 staged at `wheels-arm/bin/uv`
+    — cross-fetched from PyPI on the login node with the x86 uv
+    (`uv pip install --target ... --python-platform
+    aarch64-unknown-linux-gnu --python-version 3.12 uv`; the login
+    uv is x86-64 and cannot exec on K6n, which is why the 12-13
+    venv build fell back to pip).
+  - Pin set: `wheels-arm/requirements-arm.txt` — 198 name==version
+    pairs frozen from the proven pip venv-arm's dist-infos; verified
+    every pin matches a wheel in wheels-arm/deps or the pin wheel root
+    BEFORE the job (full offline resolution, no egress needed on the
+    node). vllm stays installed in site-packages (dist metadata +
+    platform detection, 5703116 lesson) — requirements include it.
+  - Validation: uv freeze vs requirements diff = only an extra
+    setuptools (dependency pull, nothing missing); PYTHONPATH import
+    assert against unified-arm passed (0.32.0rc1.dev3102+gab18334a4);
+    .so ctime guard clean; inkling2-mini/gh200 serve smoke via
+    `gh200-legu-launch.py` with the new LEGU_VENV env knob — healthy
+    in 190 s, 786,183 tok KV (3.00x @262k, matches the wave-27 leg),
+    coherent completion, clean shutdown.
+- x86 counterpart (no change needed): `compute/inkling2-mini/.venv`
+  was already a uv venv (stage 1); verified 12-14 that it still
+  resolves the unified tree under PYTHONPATH. Frozen for
+  documentation to `wheels-arm/requirements-x86.txt` (203 pins;
+  CAVEAT in header: egress-built incl sdist llguidance, editable
+  installs worktrees/inkling2mini — documentation, not an offline
+  recipe).
+- Compute-repo commit 2c200963fe (LEGU_VENV knob in
+  gh200-legu-launch.py + the build/smoke job). Two venvs are required
+  by arch (aarch64 vs x86-64 ELF); the arm one is the new artifact.
+- Pin-bump payoff: wheel swap becomes
+  `wheels-arm/bin/uv pip install --no-index --find-links ... -r
+  requirements-arm.txt <new pin wheel>` — no pip-resolution
+  archaeology.
