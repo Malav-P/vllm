@@ -1242,3 +1242,31 @@ t/s change. Config: add VLLM_PP_LAYER_PARTITION=14,13,13,13,13,12 to
 the slot's [container].env (glm53-w4a8-lp.toml is the staged variant;
 fold into glm53-w4a8.toml at next serve restart). Harness retained:
 pbs/gh200-unified-ab-lp.pbs.
+
+## Wave 26 (2026-12-14): MTP2/MTP3 A/B on glm53 GH200 PP=6 — latency NO / throughput YES
+
+Job 5703794 (`compute/glm53/pbs/gh200-mtp-ab.pbs`), three legs on
+unified-arm via gh200-legu-launch.py (LEGU_NO_GMU), all with static-PP +
+VLLM_PP_LAYER_PARTITION=14,13,13,13,13,12 + fp8_ds_mla KV. The W4A8
+checkpoint ships the nextn layer quantized (layer 78, 2337 entries;
+glm_moe_dsa -> DeepseekV32MTPModel, n_predict=1, index_share honored).
+Results in `compute/glm53/bench/results/20261213-gh200-mtp/`:
+
+| leg | conc-1 decode | conc-32 agg | accept len | KV tokens |
+|-----|---------------|------------|-----------|-----------|
+| control | 46.90 t/s | 407 t/s (12.8/stream) | — | 1,054,912 (4.02x) |
+| MTP2 | 34.37 t/s (−27%) | 592 t/s (+46%, 19.7/stream) | 2.48/3 | 600,960 (2.29x) |
+| MTP3 | 31.11 t/s (−34%) | 588 t/s (+45%, 19.6/stream) | 2.93/4 | 585,024 (2.23x) |
+
+- Greedy exactness gate PASS: tokens ALL SAME M-vs-P both depths
+  (worst |dlogprob| 0.0004/0.0005 = P-vs-P noise). Static-PP x
+  spec-decode forwards coexist correctly.
+- Single-stream loss is structural: MTP2 step ~72 ms vs 21.3 plain (the
+  k+1-token verify pass through 6 serial stages + draft scheduling),
+  vs the 2.48x token multiplier — the inverse of the A100 TP8 result
+  where no PP serialization exists. MTP on PP deployments is a
+  throughput lever only.
+- MTP3 adds nothing over MTP2 at saturation; depth 2 is the setting.
+- KV cost severe: −43% (draft pre-allocation).
+- Not productionized; `glm53-w4a8-mtp2.toml` kept as the validated
+  profile if a saturation-routed slot is wanted later.
