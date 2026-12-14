@@ -1207,3 +1207,26 @@ in bench/results/20261213-gh200-ab-nodg/:
 - Verdict: do NOT use VLLM_USE_DEEP_GEMM=0 on the glm53 GH200 slot.
   Stage 4 rides the wave-22 config (deep_gemm on, no explicit
   gpu-memory-utilization) with the −2.6% decode delta documented.
+
+### Wave 23 addendum: VLLM_USE_DEEP_GEMM=0 A/B — REJECTED (12-13, 5703644)
+
+Cheap test of option (b): leg U with deep_gemm disabled for the dense
+fp8 projections (cutlass scaled_mm fallback; VLLM_MOE_USE_DEEP_GEMM
+untouched). Decode 47.17 vs C 48.60 t/s (−2.9%) — marginally WORSE
+than −2.6% with deep_gemm on. The fallback is equivalent, not better,
+at these shapes. Drift stayed in the accepted class (long prompts
+token-identical; isolated spikes grew to 0.54/0.39 max — quant-layout
+change, scattered not accumulating; greedy SAME on long prompts).
+VERDICT: fallback is not a mitigation; the GEMM delta needs the pin
+bump (upstream 1d2d development) or a swapAB port. Harness variant
+kept: pbs/gh200-unified-ab-nodg.pbs, results
+bench/results/20261213-gh200-ab-nodg/.
+
+Follow-up experiment (user proposal): VLLM_PP_LAYER_PARTITION
+rebalance (14,13,13,13,13,12) on BOTH legs — targets the KV
+min-across-ranks ceiling (+10-12% predicted; binding rank moves 5 →
+1-4; rank 0 absorbs the layer via its dense-prefix slack). Serial PP
+is sum-bound, so t/s should NOT move — conc-32 phase added
+(bench/conc_speed.py) to validate that prediction and future topology
+A/Bs. Harness: pbs/gh200-unified-ab-lp.pbs + backends/
+glm53-w4a8-lp.toml.
