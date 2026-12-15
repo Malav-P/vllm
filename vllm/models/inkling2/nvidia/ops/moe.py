@@ -7,7 +7,12 @@ top-k combine.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
+
+# griddepcontrol is sm90+; kernels take a USE_PDL constexpr so the gdc ops
+# prune out of the PTX on Ampere.
+_pdl = current_platform.is_arch_support_pdl
 
 from .block_scales import _scale_offsets
 from .linear import _k_group_tile, _prefetch_k_group_tile, k_group_partials
@@ -607,6 +612,7 @@ def _fused_route_kernel(
     TAIL: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     # Programs [0, ROUTERS) compute the router K-group partials. Program
     # ROUTERS + t quantizes token t meanwhile, waits for them, selects the
@@ -623,7 +629,8 @@ def _fused_route_kernel(
     bias = _load_bias(Bias, E, E_POW2)
     lo = tl.load(ExpertBounds)
     hi = tl.load(ExpertBounds + 1)
-    tl.extra.cuda.gdc_wait()
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     if pid < ROUTERS:
         _k_group_tile(
             X,
@@ -738,6 +745,7 @@ def _route_tokens_kernel(
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
     MAX_CTAS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     # Selects a token's experts (stores their local index, -1: not local or
     # padding) and ranks its local rows within their experts (in ``Counts``,
@@ -747,8 +755,9 @@ def _route_tokens_kernel(
     bias = _load_bias(Bias, E, E_POW2)
     lo = tl.load(ExpertBounds)
     hi = tl.load(ExpertBounds + 1)
-    tl.extra.cuda.gdc_wait()
-    tl.extra.cuda.gdc_launch_dependents()
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     token = tl.full((1,), tl.program_id(0), tl.int64)
     padding = None
     if Padding is not None:
@@ -792,12 +801,14 @@ def _scatter_kernel(
     TAIL: tl.constexpr,
     BROADCAST: tl.constexpr,
     LAUNCH_DEPENDENTS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     # The tokens are complete before the routing kernel starts.
     quantized = _quantize_x(X, token, H, NVFP4, HEAD, TAIL)
-    tl.extra.cuda.gdc_wait()
-    if LAUNCH_DEPENDENTS:
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    if USE_PDL and LAUNCH_DEPENDENTS:
         tl.extra.cuda.gdc_launch_dependents()
     dst, local = _place_rows(
         Starts, Ids, Ranks, Weights, Src2Dst, Gammas, Rows, token, TOPK, LOCAL_POW2
@@ -837,13 +848,15 @@ def _scatter_nvfp4_kernel(
     TOPK: tl.constexpr,
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     # One token per single-warp program, each lane quantizing whole blocks.
     token = tl.program_id(0).to(tl.int64)
     x = X + token * H
     # The tokens are complete before the routing kernel starts.
     amax = _row_amax(x, H)
-    tl.extra.cuda.gdc_wait()
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     dst, local = _place_rows(
         Starts, Ids, Ranks, Weights, Src2Dst, Gammas, Rows, token, TOPK, LOCAL_POW2
     )
@@ -967,11 +980,12 @@ def route(
             TILE=plan.tile,
             MAX_CTAS=plan.max_ctas,
             NVFP4=nvfp4,
+            USE_PDL=_pdl(),
             num_warps=4,
             num_stages=4,
             enable_fp_fusion=False,
             launch_cooperative_grid=True,
-            launch_pdl=True,
+            launch_pdl=_pdl(),
         )
         return outputs, quantized
 
@@ -1001,8 +1015,9 @@ def route(
         LOCAL_POW2=local_pow2,
         TILE=plan.tile,
         MAX_CTAS=plan.max_ctas,
+        USE_PDL=_pdl(),
         num_warps=4 if tokens <= 128 else 1,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
     if nvfp4 and tokens >= NVFP4_SCATTER_MIN_TOKENS:
         _scatter_nvfp4_kernel[(tokens,)](
@@ -1021,9 +1036,10 @@ def route(
             TOPK=topk,
             LOCAL_POW2=local_pow2,
             TILE=plan.tile,
+            USE_PDL=_pdl(),
             num_warps=1,
             enable_fp_fusion=False,
-            launch_pdl=True,
+            launch_pdl=_pdl(),
         )
         return outputs, quantized
     _scatter_kernel[(tokens,)](
@@ -1047,9 +1063,10 @@ def route(
         TAIL=tail,
         BROADCAST=tokens < (4096 if nvfp4 else 512),
         LAUNCH_DEPENDENTS=tokens <= LAUNCH_DEPENDENTS_MAX_TOKENS,
+        USE_PDL=_pdl(),
         num_warps=2,
         enable_fp_fusion=False,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
     return outputs, quantized
 
@@ -1068,9 +1085,11 @@ def _combine_kernel(
     LAUNCH_DEPENDENTS: tl.constexpr,
     PUSH: tl.constexpr,
     HALO_ROWS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
-    if LAUNCH_DEPENDENTS:
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    if USE_PDL and LAUNCH_DEPENDENTS:
         tl.extra.cuda.gdc_launch_dependents()
     token = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -1141,6 +1160,7 @@ def _combine(
         tokens <= LAUNCH_DEPENDENTS_MAX_TOKENS,
         sp is not None,
         HALO_ROWS,
+        USE_PDL=_pdl(),
         num_warps=2,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
