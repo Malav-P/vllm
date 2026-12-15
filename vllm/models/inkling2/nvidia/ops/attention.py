@@ -12,6 +12,11 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.platforms import current_platform
+
+# griddepcontrol is sm90+; kernels take a USE_PDL constexpr so the gdc ops
+# prune out of the PTX on Ampere.
+_pdl = current_platform.is_arch_support_pdl
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import (
     _num_warps_bucket,
     bucket_max_seqlen_q,
@@ -284,8 +289,10 @@ def _gate_sink_kernel(
     H: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < H * D
@@ -332,8 +339,9 @@ def gate_sink(
         num_heads,
         width // num_heads,
         512,
+        _pdl(),
         enable_fp_fusion=False,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
 
 
@@ -455,6 +463,7 @@ def _rel_decode_combine_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
     GATED: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Merge the split partials, then apply the output gate and attention sink
     if `GATED`."""
@@ -466,7 +475,8 @@ def _rel_decode_combine_kernel(
         # gate and sink are ready.
         gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
         sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
-    tl.extra.cuda.gdc_wait()
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     y_ptrs = Y + row * H * D + head * D + offs_d
     if row >= num_actual_tokens:
         tl.store(y_ptrs, tl.zeros([BLOCK_D], tl.float32))
@@ -1294,8 +1304,9 @@ def _decode_attention(
         BLOCK_S=triton.next_power_of_2(num_splits),
         BLOCK_D=block_d,
         GATED=not draft,
+        USE_PDL=_pdl(),
         num_warps=num_warps,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
 
 
@@ -1377,5 +1388,5 @@ def _launch_rel_verify(
         DRAFT=draft,
         WINDOW=window,
         num_warps=4,
-        launch_pdl=True,
+        launch_pdl=_pdl(),
     )
