@@ -650,6 +650,8 @@ class MistralLarge5Indexer(nn.Module):
             vllm_config.model_config.max_model_len,
             max_total_seq_len,
             topk_indices_buffer,
+            self.n_heads,  # local tree: SparseAttnIndexer requires num_heads
+                           # (fp8 MQA-logits warmup); upstream call omits it
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
         )
