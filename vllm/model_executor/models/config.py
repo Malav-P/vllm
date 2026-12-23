@@ -1907,7 +1907,9 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
 
         # Use the checked-in MoE tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config
-        if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+        # upstream checks is_runtime_default() (a newer vllm.config.utils
+        # API); this tree's kernel_config uses None for unset
+        if kernel_config.enable_flashinfer_autotune is None:
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
                 "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
