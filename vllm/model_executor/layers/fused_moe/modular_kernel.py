@@ -233,6 +233,20 @@ PrepareMonolithicResultType = tuple[
 
 ReceiverType = Callable[[], PrepareResultType]
 
+# (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias) returned by
+# `prepare_mxfp4_weights`. Triton backends return `PrecisionConfig` scales.
+# NemoChonk backport (#75326): referenced by
+# experts/flashinfer_cutedsl_mxfp4_moe.py; upstream defines this alongside
+# the other prepare-result aliases.
+Mxfp4MoEWeights = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+    Any,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]
+
 ################################################################################
 # Prepare/Finalize
 ################################################################################
