@@ -37,7 +37,11 @@ class MistralLarge5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        # SM80+: routed MXFP4 experts fall through the backend oracle to
+        # Marlin W4A16 and MXFP8 dense linears run via Marlin MXFP8 — the
+        # same paths proven by glm53flash (NVFP4->Marlin) and MiniMax M3.1
+        # (MXFP8) on A100. GDP attention and sparse MQA are Triton.
+        return 80
 
     @staticmethod
     def get_config_filenames() -> list[str]:
