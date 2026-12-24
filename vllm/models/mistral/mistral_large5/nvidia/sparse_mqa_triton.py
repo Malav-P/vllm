@@ -23,6 +23,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
+from vllm.v1.attention.ops.fp8_sm80 import _decode_fp8_f32
 from vllm.utils.platform_utils import num_compute_units
 
 _HEAD_DIM = 256
@@ -182,15 +183,24 @@ def _compute_fp8_tile(
             (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
         )
 
-        k0 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
+        # Load raw fp8 bytes and decode in-kernel: an fp8-typed pointer/load is
+        # rejected by Triton below SM89. The cache is always e4m3fn (the writer
+        # encodes e4m3fn on every platform), so USE_FNUZ is False.
+        k0 = _decode_fp8_f32(
+            tl.load(
+                kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
+                mask=mask_kv[None, :],
+                other=0,
+            ),
+            False,
         ).to(q0.dtype)
-        k1 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
+        k1 = _decode_fp8_f32(
+            tl.load(
+                kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
+                mask=mask_kv[None, :],
+                other=0,
+            ),
+            False,
         ).to(q0.dtype)
         qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
             sm_scale_log2
@@ -199,15 +209,21 @@ def _compute_fp8_tile(
             qk, mask_h, mask_kv, e_max, e_sum
         )
 
-        v0 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
+        v0 = _decode_fp8_f32(
+            tl.load(
+                kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
+                mask=mask_kv[:, None],
+                other=0,
+            ),
+            False,
         ).to(q0.dtype)
-        v1 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
+        v1 = _decode_fp8_f32(
+            tl.load(
+                kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
+                mask=mask_kv[:, None],
+                other=0,
+            ),
+            False,
         ).to(q0.dtype)
         acc0 = acc0 * re_scale[:, None] + tl.dot((p * sv0[None, :]).to(q0.dtype), v0)
         acc1 = acc1 * re_scale[:, None] + tl.dot((p * sv1[None, :]).to(q0.dtype), v1)
@@ -701,11 +717,16 @@ def _gather_mqa_fp8_rows_kernel(
             mask=valid,
             other=0.0,
         )
-        vals = tl.load(
-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
+        # Raw fp8 bytes (SM80-safe); an fp8-typed pointer/load is rejected by
+        # Triton below SM89, and the cache is always e4m3fn.
+        vals = _decode_fp8_f32(
+            tl.load(
+                kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
+                mask=valid,
+                other=0,
+            ),
+            False,
+        )
         tl.store(
             dst_base + g * GROUP_SIZE + cols,
             (vals * scale).to(tl.bfloat16),
@@ -828,7 +849,7 @@ def _run_sparse_mqa(
         if is_fp8:
             _sparse_mqa_fp8_final_kernel[grid](
                 q,
-                kv.view(torch.float8_e4m3fn),
+                kv,  # uint8: fp8-typed views are rejected by Triton below SM89
                 kv,
                 indices,
                 topk_len_arg,
@@ -895,7 +916,7 @@ def _run_sparse_mqa(
     if is_fp8:
         _sparse_mqa_fp8_split_kernel[split_grid](
             q,
-            kv.view(torch.float8_e4m3fn),
+            kv,  # uint8: fp8-typed views are rejected by Triton below SM89
             kv,
             indices,
             topk_len_arg,
@@ -1068,7 +1089,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
     if num_rows == 0:
         return out
     _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
+        kv,  # uint8: fp8-typed views are rejected by Triton below SM89
         kv,
         kv.stride(0),
         kv.shape[0],
