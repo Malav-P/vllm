@@ -225,7 +225,11 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        # All kernels are Triton (`sparse_mqa_triton`) with bf16 `tl.dot`s —
+        # nothing SM90-specific. Validated upstream on 9/10; SM80 runs the
+        # same kernels (glm5next's DSA indexer + Triton sparse paths run on
+        # A100 in this tree).
+        return capability.major in (8, 9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
