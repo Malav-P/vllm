@@ -1698,6 +1698,11 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             prepare_moe_mxfp4_layer_for_marlin,
         )
 
+        # Ungated no-mul activations (e.g. ML5's CLAMPED_RELU2_NO_MUL) carry
+        # only the up projection in w13; the marlin repacker must not halve
+        # the row count nor assume w2's K covers half the intermediate.
+        w13_num_shards = 2 if activation is None or activation.is_gated else 1
+
         return prepare_moe_mxfp4_layer_for_marlin(
             layer,
             w13_weight,
@@ -1706,6 +1711,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_weight_scale,
             w13_bias,
             w2_bias,
+            w13_num_shards=w13_num_shards,
         )
 
     num_experts = w13_weight.shape[0]

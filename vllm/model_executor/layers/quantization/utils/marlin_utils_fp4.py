@@ -503,6 +503,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
     w2_scale: torch.Tensor,
     w13_bias: torch.Tensor | None,
     w2_bias: torch.Tensor | None,
+    w13_num_shards: int = 2,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -520,9 +521,12 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
     # Derive dimensions from actual weight shapes to handle rounded/padded
     # sizes correctly (e.g., Mxfp4MoEMethod rounds up hidden_dim).
-    # w13 shape: (E, 2*N, K//2)
+    # w13 shape: (E, w13_num_shards * N, K//2) — gate and up fused for gated
+    # activations (2 shards), the up projection alone for no-mul ones like
+    # Mistral Large 5's CLAMPED_RELU2 (1 shard, and w2's K covers the whole
+    # intermediate, not half of it).
     e = w13.shape[0]
-    n = w13.shape[1] // 2  # intermediate_size_per_partition
+    n = w13.shape[1] // w13_num_shards  # intermediate_size_per_partition
     k = w13.shape[2] * 2  # hidden_size
 
     param_dtype = layer.params_dtype
@@ -530,7 +534,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
     # WEIGHT: Repack weights to marlin format
     def repack_weight(weight: torch.Tensor, name: str) -> torch.Tensor:
         if "w13" in name:
-            size_n, size_k = n * 2, k
+            size_n, size_k = n * w13_num_shards, k
         else:
             size_n, size_k = k, n
 
@@ -548,7 +552,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
         tensor_list = []
         if "w13" in name:
-            size_n, size_k = n * 2, k
+            size_n, size_k = n * w13_num_shards, k
         else:
             size_n, size_k = k, n
 
