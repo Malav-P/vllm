@@ -18,6 +18,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.ops.fp8_sm80 import _encode_e4m3fn_u8
 
 
 @triton.jit
@@ -59,9 +60,10 @@ def _rms_norm_store(
             e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True)
         )
         q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+        # Raw encoded fp8 bytes (SM80-safe); bit-identical to the rtne convert.
         tl.store(
             q_ptr + row * HIDDEN_SIZE + offs,
-            q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+            _encode_e4m3fn_u8(q),
             mask=(offs < HIDDEN_SIZE) & valid,
         )
         sf_offs = (
@@ -345,17 +347,22 @@ def _fused_wide_write_read_rms_norm(
         else num_tokens
     )
     block_size = triton.next_power_of_2(hidden_size)
+    # uint8 views: the kernel stores raw encoded fp8 bytes (SM80-safe); an
+    # fp8-typed pointer would make Triton reject it below SM89. The
+    # non-quantize dummies (streams tensors) are never stored to.
+    q_u8 = q.view(torch.uint8) if q.element_size() == 1 else q
+    q2_u8 = q2.view(torch.uint8) if q2.element_size() == 1 else q2
     _fused_wide_read_rms_norm_kernel[(num_rows,)](
         streams,
         read_logit,
         weight,
         out,
-        q,
+        q_u8,
         scales,
         read_logit2,
         weight2,
         out2,
-        q2,
+        q2_u8,
         scales2,
         update,
         update if extra_update is None else extra_update,

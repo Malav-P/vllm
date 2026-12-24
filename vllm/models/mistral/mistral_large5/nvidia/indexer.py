@@ -41,6 +41,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
+from vllm.v1.attention.ops.fp8_sm80 import _encode_fp8_u8
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -126,6 +127,7 @@ def _fused_indexer_q_quant_scale_kernel(
     HEAD_BLOCK_SIZE: tl.constexpr,
     FP8_MIN: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
     CLEAR_TOPK: tl.constexpr,
     TOPK_TOKENS: tl.constexpr,
     TOPK_CLEAR_BLOCK_SIZE: tl.constexpr,
@@ -144,8 +146,10 @@ def _fused_indexer_q_quant_scale_kernel(
         q_scale, quant_scale = _ue8m0_scale_from_amax(
             tl.max(tl.abs(vals)), amax_floor, FP8_MAX
         )
-        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
-            q_fp8_ptr.dtype.element_ty
+        # Store raw encoded fp8 bytes: an fp8-typed pointer/store is rejected
+        # by Triton below SM89, and the manual encode is bit-identical.
+        quant = _encode_fp8_u8(
+            tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX), USE_FNUZ
         )
         tl.store(out_base + offsets, quant, mask=mask)
         weight = tl.load(weights_ptr + token * weights_s0 + head).to(tl.float32)
@@ -154,7 +158,7 @@ def _fused_indexer_q_quant_scale_kernel(
             weight * q_scale * weights_scale,
         )
     else:
-        zeros = tl.zeros((HEAD_BLOCK_SIZE,), dtype=q_fp8_ptr.dtype.element_ty)
+        zeros = tl.zeros((HEAD_BLOCK_SIZE,), dtype=tl.uint8)
         tl.store(out_base + offsets, zeros, mask=mask)
         tl.store(weights_out_ptr + token * weights_out_s0 + head, 0.0)
 
@@ -216,7 +220,7 @@ def _ml5_indexer_q_quant_scale(
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8,
+        q_fp8.view(torch.uint8),
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -230,6 +234,7 @@ def _ml5_indexer_q_quant_scale(
         HEAD_BLOCK_SIZE=triton.next_power_of_2(head_dim),
         FP8_MIN=float(fp8_min),
         FP8_MAX=float(fp8_max),
+        USE_FNUZ=current_platform.is_fp8_fnuz(),
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
@@ -277,8 +282,8 @@ def _fp8_quant_and_cache_write(
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    # Raw encoded fp8 bytes (SM80-safe); bit-identical to the native convert.
+    k_fp8 = _encode_fp8_u8(tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX), USE_FNUZ)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -390,11 +395,9 @@ def _ml5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
-    cache_fp8_ptr = (
-        indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
-        else indexer_k_cache
-    )
+    # uint8 view: the kernel stores raw encoded fp8 bytes (SM80-safe); an
+    # fp8-typed pointer would make Triton reject it below SM89.
+    cache_fp8_ptr = indexer_k_cache.view(torch.uint8)
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
         torch.int32 if use_mx_scale else torch.float32
     )
