@@ -95,7 +95,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 q,
                 kv,
                 indices,
-                sm_scale=self.softmax_scale,
+                sm_scale=self.scale,
                 num_kv_splits=splits,
                 sm_count=self._sm_count,
                 return_lse=self.need_to_return_lse_for_decode,
@@ -115,27 +115,30 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
                 device=device,
             )
 
-    def _forward_bf16_kv(
+    def _forward_mqa_kernel(
         self,
-        q: torch.Tensor,  # [sq, heads, d_qk]
-        kv_c_and_k_pe_cache: torch.Tensor,  # [blocks, heads, d_qk]
-        topk_indices: torch.Tensor,  # [sq, topk]
-        attn_metadata: XPUMLASparseMetadata,
-    ) -> torch.Tensor:
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        *,
+        layer: AttentionLayer,
+        block_size: int,
+        is_decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
         num_tokens = q.shape[0]
-        kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(
-            -1, 1, kv_c_and_k_pe_cache.shape[-1]
-        )
-        topk_indices = topk_indices.view(num_tokens, 1, -1)
+        kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
         output = triton_mla_sparse_attention(
             q,
-            kv_c_and_k_pe_cache,
-            topk_indices,
-            sm_scale=self.softmax_scale,
+            kv_rows.view(-1, 1, kv_rows.shape[-1]),
+            topk_indices.view(num_tokens, 1, -1),
+            sm_scale=self.scale,
             sm_count=self._sm_count,
             sink=self.sinks,
         )
-        return output[:, : self.num_heads, :]
+        return output[:, : self.num_heads, :], None
 
     def forward_mqa(
         self,
@@ -180,7 +183,7 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
             q,
             kv_rows.view(-1, 1, kv_rows.shape[-1]),
             local_indices.view(num_tokens, 1, -1),
-            sm_scale=self.softmax_scale,
+            sm_scale=self.scale,
             sm_count=self._sm_count,
             return_lse=True,
         )
