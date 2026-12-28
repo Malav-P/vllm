@@ -3,10 +3,14 @@ job_dirs:
   - ".buildkite/image_build"
   - ".buildkite/test_areas"
   - ".buildkite/hardware_tests"
+# Every step whose test commands are plain pytest is split into shards from
+# recorded test timings. A step opts out with `automatic_shard: false`.
+automatic_shard_default: true
 run_all_patterns:
   - "docker/Dockerfile"
   - "requirements/common.txt"
   - "requirements/cuda.txt"
+  - "requirements/release/cuda.txt"
   - "requirements/kv_connectors.txt"
   - "requirements/build/cuda.txt"
   - "requirements/test/cuda.txt"
@@ -39,6 +43,7 @@ run_all_exclude_patterns:
 cuda_only_run_all_patterns:
   - "docker/Dockerfile$"
   - "requirements/cuda.txt"
+  - "requirements/release/cuda.txt"
   - "requirements/kv_connectors.txt"
   - "requirements/build/cuda.txt"
   - "requirements/test/cuda.txt"

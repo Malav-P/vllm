@@ -6,11 +6,10 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
-from functools import partial
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +49,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
 )
 from vllm.distributed.parallel_state import (
-    Handle,
     checkpoint_prepare_distributed_state,
     checkpoint_restore_distributed_state,
     get_pcp_group,
@@ -60,12 +58,7 @@ from vllm.distributed.parallel_state import (
     resume_device_comms,
     suspend_device_comms,
 )
-from vllm.distributed.pp_transport import (
-    PPTransport,
-    RowSpec,
-    check_intermediate_tensors,
-    row_specs,
-)
+from vllm.distributed.pp_transport import PPTransport
 from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -78,14 +71,23 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     share_source_lm_heads,
 )
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
+from vllm.model_executor.model_loader.base_loader import (
+    BaseModelLoader,
+    get_bound_model_loader,
+    unbind_model_loader,
+)
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
+from vllm.model_executor.model_loader.weight_utils import (
+    release_checkpoint_page_cache,
+)
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -103,10 +105,16 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
     MemorySnapshot,
+    PeakTracker,
+    active_peak_tracker,
     format_gib,
     memory_profiling,
 )
-from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.torch_utils import (
+    current_stream,
+    set_random_seed,
+    set_torch_threads_for_runtime,
+)
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -137,16 +145,23 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    preserve_serving_state,
+    run_kv_cache_sizing_warmup,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
 
-_VLLM_STATIC_PP = os.environ.get("VLLM_STATIC_PP", "0") == "1"
+
+def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
+    """The loader that loaded the runner's model, if it recorded itself."""
+    return get_bound_model_loader(getattr(model_runner, "model", None))
 
 
 def _min_across_ranks(value: int) -> int:
@@ -195,38 +210,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
-class AsyncIntermediateTensors(IntermediateTensors):
-    """IntermediateTensors with lazy comm synchronization"""
-
-    def __init__(
-        self,
-        tensors: dict[str, torch.Tensor],
-        comm_handles: list[Handle] | None = None,
-        comm_postprocess: list[Callable[[], None]] | None = None,
-    ) -> None:
-        super().__init__(tensors)
-        self._comm_handles = comm_handles
-        self._comm_postprocess = comm_postprocess
-        self._comm_waited = False
-
-    def wait_for_comm(self) -> None:
-        if self._comm_waited:
-            return
-        if self._comm_handles:
-            for handle in self._comm_handles:
-                handle.wait()
-        if self._comm_postprocess:
-            for fn in self._comm_postprocess:
-                fn()
-        self._comm_waited = True
-
-    def __getattribute__(self, name: str):
-        # ensure `.tensors` is ready before use
-        if name == "tensors" and not object.__getattribute__(self, "_comm_waited"):
-            object.__getattribute__(self, "wait_for_comm")()
-        return object.__getattribute__(self, name)
-
-
 # Above PyTorch's 20 MiB segment for 1-10 MiB requests: at 20 a freed segment
 # is oversize, is never reused, and fills the device.
 _MAX_SPLIT_SIZE_MB = 21
@@ -241,8 +224,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
-            raise ValueError("vLLM's model runner requires Triton.")
+        self._validate_triton()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -281,23 +263,20 @@ class Worker(WorkerBase):
         self.profiler_config = vllm_config.profiler_config
         self._validate_profiler_config()
 
-        # Device handles of the previous step's PP intermediate-tensor send.
-        self._pp_send_work: list[Handle] = []
-        # Static PP handoff (VLLM_STATIC_PP=1): count of handshake-path
-        # sends (the first send must carry the metadata the downstream
-        # rank's first receive consumes) and the static sends' keep-alive.
-        self._static_pp_handshake_sends = 0
-        self._static_pp_keep: list[torch.Tensor] = []
-        # Chosen by VLLM_PP_TRANSPORT in load_model; None sends over NCCL.
+        # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
         self._pp_transport: PPTransport | None = None
-        # What a non-first PP rank receives into; checked on the NCCL path.
-        self._pp_recv_specs: dict[str, RowSpec] = {}
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.model_share_engine: ModelShareEngine | None = None
+
+    def _validate_triton(self) -> None:
+        """Validate Triton availability for the runner used by this worker."""
+        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
+            raise ValueError("vLLM's model runner requires Triton.")
 
     def _validate_profiler_config(self) -> None:
         validate_worker_profiler_config(self.profiler_config)
@@ -349,13 +328,17 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        if loader := _bound_model_loader(self.model_runner):
+            loader.on_sleep(level)
+
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
         # Level 2 keeps everything the weight update doesn't rewrite.
@@ -407,6 +390,9 @@ class Worker(WorkerBase):
 
         self.synchronize_device()
 
+        if loader := _bound_model_loader(self.model_runner):
+            loader.on_wake_up(tags)
+
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
@@ -417,10 +403,18 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        # Connectors are created after the communicators, so release them first.
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_prepare()
         checkpoint_prepare_distributed_state()
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
+        if kv_engine_id is not None:
+            assert self.vllm_config.kv_transfer_config is not None
+            self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
         checkpoint_restore_distributed_state()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_restore()
 
     def _weight_checksum_prefix(self) -> str:
         # data_parallel_rank is 0 in dense workers; only the index is unique.
@@ -534,6 +528,9 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            # Move to the dedicated per-process stream before any work, so streams
+            # cached later (e.g. main_stream) are the one the model runs on.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -642,13 +639,33 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        with (
-            self._maybe_get_memory_pool_context(tag="weights"),
-            set_current_vllm_config(self.vllm_config),
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
-            self._external_weight_charges.track(),
+        @contextmanager
+        def weights_allocation_context():
+            with (
+                self._maybe_get_memory_pool_context(tag="weights"),
+                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                self._external_weight_charges.track(),
+            ):
+                yield
+
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.load_model(
+                load_dummy_weights=load_dummy_weights,
+                weights_allocation_context=weights_allocation_context(),
+                runtime_allocation_context=self._maybe_get_memory_pool_context(
+                    tag="runtime"
+                ),
+            )
+
+        if (
+            self.vllm_config.load_config.release_weight_page_cache
+            and not load_dummy_weights
         ):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            # After the drafter too, which may read the same checkpoint files,
+            # and after every rank, so that a rank still loading keeps the
+            # pages it prefetched.
+            get_world_group().barrier()
+            release_checkpoint_page_cache()
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
@@ -657,15 +674,15 @@ class Worker(WorkerBase):
                 format_gib(self.requested_memory),
             )
 
-        persistent = self.model_runner.intermediate_tensors
-        if persistent is not None:
-            self._pp_recv_specs = row_specs(persistent.tensors)
-
-        if envs.VLLM_PP_TRANSPORT != "nccl" and self._pp_transport is None:
+        if self._pp_transport is None:
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            self._pp_transport = create_pp_transport(
+                self.vllm_config,
+                self.model_runner.intermediate_tensors,
+                self.model_runner.pp_handler,
+            )
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -677,6 +694,16 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+        if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        ):
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config, export=True
+            )
+            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -721,11 +748,20 @@ class Worker(WorkerBase):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        if self.vllm_config.load_config.release_weight_page_cache:
+            # No barrier: a reload need not run on every rank of the world
+            # group, which spans engines under MoE data parallelism.
+            release_checkpoint_page_cache()
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
         self._kv_cache_reclaimable = reclaimable
+
+    def _reserve_dbo_workspaces(self) -> None:
+        # DBO runs the target model on lane 0. The DSpark draft runs outside
+        # the microbatch runner, so its lane only needs microbatch 0.
+        current_workspace_manager().reserve_ubatch_workspaces(lane=0)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -750,6 +786,7 @@ class Worker(WorkerBase):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+                self._reserve_dbo_workspaces()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -788,6 +825,7 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -824,6 +862,20 @@ class Worker(WorkerBase):
             profile_result.non_kv_cache_memory = (
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
+
+        if not self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache measures the serving growth after warmup.
+            floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
+            shortfall = floor - profile_result.transient_peak_headroom
+            if shortfall > 0:
+                logger.info_once(
+                    "KV cache sizing keeps %s GiB free for serving transients "
+                    "(platform floor; the profile run peaked at %s GiB)",
+                    format_gib(floor),
+                    format_gib(profile_result.transient_peak_headroom),
+                )
+                profile_result.transient_peak_headroom += shortfall
+                profile_result.non_kv_cache_memory += shortfall
 
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
@@ -903,7 +955,9 @@ class Worker(WorkerBase):
     ) -> dict[tuple[int, int], KVConnectorHandshakeMetadata] | None:
         """Get KV connector metadata from this worker if available.
 
-        Returned dict is keyed by `(pp_rank, tp_rank)`.
+        Returned dict is keyed by `(pp_rank, tp_rank)`. Under PCP without DCP,
+        the other PCP ranks hold copies of PCP rank 0's KV cache, so only PCP
+        rank 0 reports.
         """
         if not has_kv_transfer_group():
             return None
@@ -917,13 +971,12 @@ class Worker(WorkerBase):
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
         parallel_config = self.vllm_config.parallel_config
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            and parallel_config.decode_context_parallel_size > 1
-        ):
-            tp_rank += (
-                get_pcp_group().rank_in_group * parallel_config.tensor_parallel_size
-            )
+        if parallel_config.prefill_context_parallel_size > 1:
+            pcp_rank = get_pcp_group().rank_in_group
+            if parallel_config.decode_context_parallel_size > 1:
+                tp_rank += pcp_rank * parallel_config.tensor_parallel_size
+            elif pcp_rank > 0:
+                return None
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
@@ -1021,18 +1074,6 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
-    def get_simple_cpu_offload_num_cpu_blocks(self) -> int | None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
-            _find_simple_cpu_offload_connector,
-        )
-
-        if not has_kv_transfer_group():
-            return None
-        connector = _find_simple_cpu_offload_connector(get_kv_transfer_group())
-        if connector is None:
-            return None
-        return connector.get_aligned_num_cpu_blocks()
-
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # Every rank must reach the same decision: one that keeps the feature
         # would wait in the block-count all-reduces for one that dropped it.
@@ -1082,8 +1123,9 @@ class Worker(WorkerBase):
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
-            # One-off autotuning is excluded by kernel_warmup.
-            torch.accelerator.reset_peak_memory_stats(self.device)
+            # One-off autotuning is excluded by kernel_warmup, and a compile
+            # by the tracker.
+            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
         warmup_sizes: list[int] = []
 
         if (
@@ -1140,23 +1182,22 @@ class Worker(WorkerBase):
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
-            # sizing steps run beside only the blocks they address.
+            # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Null stale ids past each row's last block, which the shrink unmapped:
-            # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
-            self.model_runner.block_tables.clear_input_block_tables()
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
+            # Blocks committed for the steps' prompts would take the memory they
+            # measure, so their KV goes to the null block.
+            with preserve_serving_state(self.model_runner):
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
-            if not self.model_config.enforce_eager:
-                # Warmup's blocks hold garbage and capture addresses only the
-                # null block: release them so the graphs fit (encoder graphs
-                # can take GiBs). extend_kv_cache commits the size measured
-                # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            active_peak_tracker.reset(peak_tracker_token)
+            # Sliding-window attention loads the null block under mask, where a
+            # NaN would still propagate: remap it to drop the steps' KV.
+            kv_cache.release_physical()
+            kv_cache.recommit()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1273,6 +1314,11 @@ class Worker(WorkerBase):
             )
 
             trigger_inductor_lazy_init(self.device)
+
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.log_untuned_gemm_shapes()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1522,46 +1568,17 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
+        if self._pp_transport is not None:
+            self._pp_transport.wait_sends()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if _VLLM_STATIC_PP and forward_pass and not get_pp_group().is_first_rank:
-            if self._pp_transport is not None:
-                raise RuntimeError(
-                    "VLLM_STATIC_PP is only implemented for the NCCL PP "
-                    "transport; unset it or set VLLM_PP_TRANSPORT=nccl."
-                )
-            if get_tp_group().world_size > 1:
-                raise RuntimeError(
-                    "VLLM_STATIC_PP requires TP=1 (no all-gather path in "
-                    "the static receive); unset the env var."
-                )
-            # Skip the worker-level receive entirely: the model runner
-            # posts the static irecvs inside execute_model, where the padded
-            # token count (which the sender's rows equal, by symmetric
-            # dispatch) is known. intermediate_tensors stays None.
-        elif forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
+        if forward_pass and not get_pp_group().is_first_rank:
+            assert self._pp_transport is not None
+            self._pp_transport.prepare_recv(
+                scheduler_output.total_num_scheduled_tokens
+            )
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
-        elif forward_pass and not get_pp_group().is_first_rank:
-            tensor_dict, comm_handles, comm_postprocess = (
-                get_pp_group().irecv_tensor_dict(
-                    all_gather_group=get_tp_group(),
-                )
-            )
-            assert tensor_dict is not None
-            # After the postprocessing that all-gathers and reshapes the tensors.
-            comm_postprocess.append(
-                partial(check_intermediate_tensors, tensor_dict, self._pp_recv_specs)
-            )
-            intermediate_tensors = AsyncIntermediateTensors(
-                tensor_dict,
-                comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
-            )
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -1581,34 +1598,18 @@ class Worker(WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
-        if self._pp_transport is not None:
-            self._pp_transport.send(output.tensors, get_pp_group())
-        elif _VLLM_STATIC_PP and self._static_pp_handshake_sends >= 1:
-            # Static from the second send on: the downstream rank consumes
-            # a handshake receive (metadata) on its first step, so the first
-            # send must carry it. Rows are whatever the model produced; the
-            # receiver sizes its irecvs from its own identical dispatch.
-            handles, self._static_pp_keep = (
-                get_pp_group()._static_isend_tensor_dict(output.tensors)
-            )
-            # All handles are device isends that must be waited at the top
-            # of the next step; unlike the handshake path there is no
-            # leading metadata handle to drop.
-            self._pp_send_work = handles
-        else:
-            # Non-blocking send of the intermediate tensors. The metadata handle
-            # is reaped lazily by the GroupCoordinator; the device handles are
-            # waited at the top of the next step.
-            handles = get_pp_group().isend_tensor_dict(
-                output.tensors,
-                all_gather_group=get_tp_group(),
-            )
-            self._static_pp_handshake_sends += 1
-            self._pp_send_work = handles[1:]
+        assert self._pp_transport is not None
+        self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        return self.model_runner.kv_connector.next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        self.model_runner.kv_connector.poll()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1689,7 +1690,25 @@ class Worker(WorkerBase):
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
+            allow_skip_drafts=True,
         )
+
+    def probe_forward(self) -> str | None:
+        try:
+            # Not execute_dummy_batch: its timer drains the iteration records,
+            # which only the engine's own dummy batches report.
+            self.model_runner._dummy_run(
+                self.model_runner.decode_query_len,
+                uniform_decode=True,
+                num_active_loras=0,
+            )
+            self.synchronize_device()
+        except Exception as e:
+            logger.exception("Forward probe failed")
+            # The engine keeps serving: undo the dummy run's connector disable.
+            self.model_runner.kv_connector.set_disabled(False)
+            return repr(e)
+        return None
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_runner.add_lora(lora_request)
@@ -1909,6 +1928,11 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        if (model_runner := getattr(self, "model_runner", None)) is not None and (
+            eplb_state := getattr(model_runner, "eplb_state", None)
+        ) is not None:
+            eplb_state.stop_async_loop()
+
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
@@ -1922,12 +1946,22 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.shutdown()
+            self.model_share_engine = None
+
         self.elastic_ep_executor.shutdown()
 
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
+            unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
+
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
