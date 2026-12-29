@@ -59,15 +59,16 @@ class TritonMLASparseImpl(XPUMLASparseImpl):
     can_return_lse_for_decode: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
+        # Optional per-head attention sink (ERNIE 5.5 DSA), an fp32 tensor of
+        # num_heads additive logit biases; None keeps the sink-free kernels.
+        sinks: torch.Tensor | None = kwargs.pop("sinks", None)
         super().__init__(*args, **kwargs)
+        self.sinks = sinks
         cfg = get_current_vllm_config_or_none()
         self._cp_interleave = (
             cfg.parallel_config.cp_kv_cache_interleave_size if cfg is not None else 1
         )
         self._sm_count: int | None = None
-        # Optional per-head attention sink (ERNIE 5.5 DSA), an fp32 tensor of
-        # num_heads additive logit biases; None keeps the sink-free kernels.
-        self.sinks: torch.Tensor | None = kwargs.get("sinks")
         if self.topk_indices_buffer is not None:
             self._sm_count = num_compute_units(self.topk_indices_buffer.device.index)
         self._warmup_autotune(kwargs["indexer"])

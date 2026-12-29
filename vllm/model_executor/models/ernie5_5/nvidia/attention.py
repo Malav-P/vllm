@@ -393,8 +393,8 @@ class GatedDeepGemmLinear:
 
     @classmethod
     def wrap(cls, linear: nn.Module) -> "GatedDeepGemmLinear | None":
-        from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-            DeepGemmFp8BlockScaledMMKernel,
+        from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+            DeepGemmFp8BlockLinearKernel,
         )
 
         kernel = getattr(linear.quant_method, "fp8_linear", None)
@@ -402,7 +402,7 @@ class GatedDeepGemmLinear:
         # Hopper takes float32 scales).
         if (
             get_tensor_model_parallel_world_size() != 1
-            or not isinstance(kernel, DeepGemmFp8BlockScaledMMKernel)
+            or not isinstance(kernel, DeepGemmFp8BlockLinearKernel)
             or not kernel.use_deep_gemm_e8m0
             or DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
             or linear.input_size % 512
